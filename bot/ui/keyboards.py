@@ -32,6 +32,7 @@ def action_menu(job_id: str, has_subtitle_streams: bool,
          _btn("📋 Media info", "a", job_id, "minfo")],
         [_btn("✖️ Cancel", "x", job_id)],
     ]
+    rows.insert(2, [_btn("☁️ FC Compress", "a", job_id, "fccmp")])
     if fc:
         rows.insert(2, [_btn("☁️ FC hardsub", "a", job_id, "fchs")])
     return InlineKeyboardMarkup(rows)
