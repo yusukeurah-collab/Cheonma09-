@@ -306,7 +306,7 @@ async def _handle_setting(rt: Runtime, cb: CallbackQuery, arg: str) -> None:
 
 
 async def _handle_action(rt: Runtime, cb: CallbackQuery, job: Job,
-                         action: str) -> None   
+                         action: str) -> None:   
     from bot.handlers.cloud_compress import handle_fc_compress_action
     if await handle_fc_compress_action(rt, cb, job, action):
         return
