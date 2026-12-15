@@ -1,0 +1,145 @@
+"""Watermark for files produced OUTSIDE the local FFmpeg pipeline.
+
+FreeConvert (and CloudConvert) compress or hardsub the video in the cloud and
+we only get the finished file back, so the watermark cannot be part of that
+encode. This module adds it afterwards with one local FFmpeg pass, using the
+very same filters as the local encodes (bot.services.ffmpeg), so the result
+looks identical wherever the video was produced.
+
+The pass re-encodes the video (fast preset, audio is copied). It never raises:
+if anything goes wrong the original file is kept and delivery continues.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from bot.services.encoding import EncodePlan
+from bot.services.ffmpeg import WATERMARK_POSITIONS, build_video_filter
+
+log = logging.getLogger(__name__)
+
+_TIMEOUT_S = 2 * 3600
+
+
+@dataclass(frozen=True, slots=True)
+class WatermarkSettings:
+    text: str = ""
+    image: str = ""
+    position: str = "tr"
+    opacity: float = 0.6
+    text_size: float = 4.0
+    logo_width: float = 15.0
+    font: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.text or self.image)
+
+    @classmethod
+    def from_config(cls, cfg) -> "WatermarkSettings":
+        return cls(
+            text=cfg.watermark_text, image=cfg.watermark_image,
+            position=cfg.watermark_position, opacity=cfg.watermark_opacity,
+            text_size=cfg.watermark_text_size,
+            logo_width=cfg.watermark_logo_width, font=cfg.watermark_font,
+        )
+
+    @classmethod
+    def from_env(cls) -> "WatermarkSettings":
+        """Same variables and defaults as Config.load()."""
+        from bot.config import _find_default_font
+
+        def num(name: str, default: float, lo: float, hi: float) -> float:
+            try:
+                return min(hi, max(lo, float(os.environ.get(name, "") or default)))
+            except ValueError:
+                return default
+
+        text = " ".join((os.environ.get("WATERMARK_TEXT") or "").split())
+        image = os.environ.get("WATERMARK_IMAGE", "").strip()
+        if image and not Path(image).is_file():
+            image = ""
+        position = (os.environ.get("WATERMARK_POSITION") or "tr").strip().lower()
+        if position not in WATERMARK_POSITIONS:
+            position = "tr"
+        font = os.environ.get("WATERMARK_FONT", "").strip()
+        if font and not Path(font).is_file():
+            font = ""
+        if text and not font:
+            font = _find_default_font()
+        return cls(
+            text=text, image=image, position=position,
+            opacity=num("WATERMARK_OPACITY", 0.6, 0.05, 1.0),
+            text_size=num("WATERMARK_SIZE", 4.0, 1.0, 20.0),
+            logo_width=num("WATERMARK_LOGO_WIDTH", 15.0, 3.0, 60.0),
+            font=font,
+        )
+
+
+async def _frame_size(path: str, ffprobe: str) -> tuple[int, int]:
+    proc = await asyncio.create_subprocess_exec(
+        ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-of", "json", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await proc.communicate()
+    streams = json.loads(out or b"{}").get("streams") or []
+    if not streams:
+        return 0, 0
+    return int(streams[0].get("width") or 0), int(streams[0].get("height") or 0)
+
+
+async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
+                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe") -> str:
+    """Burn the watermark into `path` (replaced in place). Returns the path.
+
+    No-op when disabled. On any failure the original file is left untouched.
+    """
+    path = str(path)
+    if not settings.enabled or not os.path.isfile(path):
+        return path
+    tmp = path + ".wm" + (Path(path).suffix or ".mp4")
+    try:
+        width, height = await _frame_size(path, ffprobe)
+        if not width or not height:
+            log.warning("watermark skipped: no video stream in %s", path)
+            return path
+        plan = EncodePlan(
+            video_codec="libx264", preset="veryfast", crf=21,
+            wm_text=settings.text, wm_image=settings.image,
+            wm_position=settings.position, wm_opacity=settings.opacity,
+            wm_text_size_pct=settings.text_size,
+            wm_logo_width_pct=settings.logo_width, wm_font=settings.font,
+            wm_out_width=width, wm_out_height=height,
+        )
+        vf = build_video_filter(plan)
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", path,
+               "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+               "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+               "-crf", "21", "-pix_fmt", "yuv420p",
+               "-c:a", "copy", "-c:s", "copy", "-movflags", "+faststart", tmp]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE)
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), _TIMEOUT_S)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise RuntimeError("watermark pass timed out")
+        if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            raise RuntimeError((err or b"").decode(errors="replace")[-300:])
+        os.replace(tmp, path)
+        return path
+    except Exception as exc:  # noqa: BLE001 — never block delivery
+        log.warning("watermark failed (%s): keeping the original file", exc)
+        return path
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass

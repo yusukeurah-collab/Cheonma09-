@@ -28,6 +28,7 @@ from pyrogram.types import CallbackQuery, Message
 from bot.services import freeconvert as fc
 from bot.services.cloudconvert import compress_with_fallback
 from bot.services.smart_rename import build_final_name, resolution_label
+from bot.services.watermark import WatermarkSettings, apply_watermark
 
 log = logging.getLogger(__name__)
 
@@ -274,6 +275,13 @@ async def process_cloud_compress(client, chat_id: int, user_id: int, status, *,
                 os.remove(src_path)
             except OSError:
                 pass
+
+        wm = WatermarkSettings.from_env()
+        if wm.enabled:
+            await _safe_edit(status, "💧 Ajout du watermark…")
+            path = await apply_watermark(
+                path, wm, ffmpeg=os.environ.get("FFMPEG_PATH") or "ffmpeg",
+                ffprobe=os.environ.get("FFPROBE_PATH") or "ffprobe")
 
         await _safe_edit(status, f"📤 Envoi sur Telegram… (via {provider})")
         out_size = os.path.getsize(path)
