@@ -131,6 +131,16 @@ class EncodePlan:
     subtitle_lang: str = ""          # language of the burned subtitle (for naming)
     fonts_dir: str = ""
     deinterlace: bool = False
+    # Watermark (both empty = none). Filled from Config just before encoding.
+    wm_text: str = ""
+    wm_image: str = ""               # path to a PNG/JPG logo
+    wm_position: str = "tr"          # tl | tr | bl | br | c
+    wm_opacity: float = 0.6          # 0.05 .. 1.0
+    wm_text_size_pct: float = 4.0    # text height, % of the output's shorter side
+    wm_logo_width_pct: float = 15.0  # logo width, % of the output width
+    wm_font: str = ""                # .ttf/.otf path ("" = fontconfig default)
+    wm_out_width: int = 0            # output frame size, used to size text/logo
+    wm_out_height: int = 0
 
     @property
     def target_height_label(self) -> int | None:

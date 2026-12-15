@@ -41,12 +41,89 @@ def escape_filter_path(path: str) -> str:
     return path
 
 
+# ── Watermark ────────────────────────────────────────────────────────────
+# Margins are a fraction of the frame so the mark sits at the same relative
+# place at 360p and at 1080p.
+_WM_MARGIN_X = 0.02
+_WM_MARGIN_Y = 0.03
+
+# position → (x, y) for drawtext (uses w/h = frame, text_w/text_h = text box)
+_WM_TEXT_POS = {
+    "tl": (f"w*{_WM_MARGIN_X}", f"h*{_WM_MARGIN_Y}"),
+    "tr": (f"w-text_w-w*{_WM_MARGIN_X}", f"h*{_WM_MARGIN_Y}"),
+    "bl": (f"w*{_WM_MARGIN_X}", f"h-text_h-h*{_WM_MARGIN_Y}"),
+    "br": (f"w-text_w-w*{_WM_MARGIN_X}", f"h-text_h-h*{_WM_MARGIN_Y}"),
+    "c": ("(w-text_w)/2", "(h-text_h)/2"),
+}
+# position → (x, y) for overlay (W/H = frame, w/h = logo)
+_WM_LOGO_POS = {
+    "tl": (f"W*{_WM_MARGIN_X}", f"H*{_WM_MARGIN_Y}"),
+    "tr": (f"W-w-W*{_WM_MARGIN_X}", f"H*{_WM_MARGIN_Y}"),
+    "bl": (f"W*{_WM_MARGIN_X}", f"H-h-H*{_WM_MARGIN_Y}"),
+    "br": (f"W-w-W*{_WM_MARGIN_X}", f"H-h-H*{_WM_MARGIN_Y}"),
+    "c": ("(W-w)/2", "(H-h)/2"),
+}
+WATERMARK_POSITIONS = tuple(_WM_TEXT_POS)
+
+
+def escape_drawtext_text(text: str) -> str:
+    r"""Escape user text for the drawtext `text=` option inside a -vf string.
+
+    Two parsing levels apply (option level, then filtergraph level), so every
+    special character is escaped for the option parser first and the result is
+    escaped again for the filtergraph parser. `expansion=none` is also set on
+    the filter, so `%` and `\` sequences are never interpreted as functions.
+    """
+    text = text.replace("\n", " ").replace("\r", " ")
+    text = " ".join(text.split())               # no newlines / odd whitespace
+    for ch in ("\\", ":", "'"):                # level 1: option parser
+        text = text.replace(ch, "\\" + ch)
+    for ch in ("\\", "'", ",", ";", "[", "]", "="):   # level 2: filtergraph
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+def _wm_opacity(plan: EncodePlan) -> float:
+    return min(1.0, max(0.05, float(plan.wm_opacity)))
+
+
+def _watermark_text_filter(plan: EncodePlan) -> str:
+    x, y = _WM_TEXT_POS.get(plan.wm_position, _WM_TEXT_POS["tr"])
+    short = min(plan.wm_out_width, plan.wm_out_height) if (
+        plan.wm_out_width and plan.wm_out_height) else 720
+    size = max(12, int(round(short * plan.wm_text_size_pct / 100)))
+    font = (f"fontfile='{escape_filter_path(plan.wm_font)}'"
+            if plan.wm_font else "font=Sans")
+    return (
+        f"drawtext={font}:text={escape_drawtext_text(plan.wm_text)}"
+        f":expansion=none:fontsize={size}"
+        f":fontcolor=white@{_wm_opacity(plan):.2f}"
+        f":borderw={max(1, size // 18)}:bordercolor=black@{_wm_opacity(plan) * 0.8:.2f}"
+        f":x={x}:y={y}"
+    )
+
+
+def _watermark_logo_source(plan: EncodePlan) -> tuple[str, str]:
+    """(source chain ending in [wm], overlay filter) for the logo."""
+    width = max(16, int(round((plan.wm_out_width or 1280)
+                              * plan.wm_logo_width_pct / 100)))
+    width -= width % 2
+    x, y = _WM_LOGO_POS.get(plan.wm_position, _WM_LOGO_POS["tr"])
+    src = (
+        f"movie='{escape_filter_path(plan.wm_image)}',format=rgba,"
+        f"colorchannelmixer=aa={_wm_opacity(plan):.2f},"
+        f"scale={width}:-2:flags=lanczos[wm]"
+    )
+    return src, f"overlay=x={x}:y={y}:format=auto"
+
+
 def build_video_filter(plan: EncodePlan, *, source_path: str = "") -> str:
     """Compose the -vf chain: deinterlace → scale → pad → subtitles → format.
 
     Subtitles are rendered AFTER scaling (crisp text at output resolution;
     libass maps ASS PlayRes coordinates onto the actual frame size, so
-    positioning is preserved).
+    positioning is preserved). The watermark (text and/or logo) comes after
+    the subtitles so it always stays on top.
     """
     chain: list[str] = []
     if plan.deinterlace:
@@ -71,9 +148,30 @@ def build_video_filter(plan: EncodePlan, *, source_path: str = "") -> str:
         else:
             raise FFmpegError("Hardsub requested but no subtitle source resolved.")
         chain.append(sub)
+    logo_src = logo_overlay = ""
+    if plan.video_codec != "copy":
+        if plan.wm_image:
+            logo_src, logo_overlay = _watermark_logo_source(plan)
+        if plan.wm_text:
+            logo_chain_text = _watermark_text_filter(plan)
+        else:
+            logo_chain_text = ""
+    else:
+        logo_chain_text = ""
+
+    tail: list[str] = []
+    if logo_chain_text:
+        tail.append(logo_chain_text)
     if plan.pix_fmt and plan.video_codec != "copy":
-        chain.append(f"format={plan.pix_fmt}")
-    return ",".join(chain)
+        tail.append(f"format={plan.pix_fmt}")
+
+    if not logo_src:
+        return ",".join(chain + tail)
+
+    # Logo present → labelled graph: main chain → [bg], logo → [wm], overlay.
+    head = ",".join(chain) or "null"
+    after = ("," + ",".join(tail)) if tail else ""
+    return f"{logo_src};[in]{head}[bg];[bg][wm]{logo_overlay}{after}[out]"
 
 
 def _rate_args(plan: EncodePlan, pass_num: int, passlog: str) -> list[str]:

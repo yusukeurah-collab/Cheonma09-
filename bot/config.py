@@ -28,6 +28,29 @@ def _split_ids(raw: str) -> tuple[int, ...]:
     return tuple(out)
 
 
+WATERMARK_POSITIONS = ("tl", "tr", "bl", "br", "c")
+
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+)
+
+
+def _find_default_font() -> str:
+    """A bold font file for the text watermark, or "" (FFmpeg then falls back
+    to fontconfig's default sans)."""
+    for cand in _FONT_CANDIDATES:
+        if Path(cand).is_file():
+            return cand
+    return ""
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     # Telegram
@@ -100,6 +123,15 @@ class Config:
 
     # UX
     progress_update_interval: float = 4.0
+
+    # Watermark burned into every locally-encoded video (empty = off).
+    watermark_text: str = ""
+    watermark_image: str = ""        # path to a PNG/JPG logo
+    watermark_position: str = "tr"   # tl | tr | bl | br | c
+    watermark_opacity: float = 0.6
+    watermark_text_size: float = 4.0     # % of the output's shorter side
+    watermark_logo_width: float = 15.0   # % of the output width
+    watermark_font: str = ""         # .ttf/.otf; empty = auto-detect
 
     # Derived at load time
     secrets: tuple[str, ...] = field(default=(), repr=False)
@@ -220,6 +252,21 @@ class Config:
         if dump_mode not in ("copy", "forward"):
             errors.append("DUMP_MODE must be 'copy' or 'forward'")
 
+        watermark_text = " ".join(opt("WATERMARK_TEXT").split())
+        watermark_image = opt("WATERMARK_IMAGE")
+        if watermark_image and not Path(watermark_image).is_file():
+            errors.append(f"WATERMARK_IMAGE: file not found: {watermark_image!r}")
+        watermark_position = opt("WATERMARK_POSITION", "tr").lower()
+        if watermark_position not in WATERMARK_POSITIONS:
+            errors.append("WATERMARK_POSITION must be one of: "
+                          + ", ".join(WATERMARK_POSITIONS))
+            watermark_position = "tr"
+        watermark_font = opt("WATERMARK_FONT")
+        if watermark_font and not Path(watermark_font).is_file():
+            errors.append(f"WATERMARK_FONT: file not found: {watermark_font!r}")
+        elif watermark_text and not watermark_font:
+            watermark_font = _find_default_font()
+
         if errors:
             raise ConfigError(
                 "Configuration invalid:\n  - " + "\n  - ".join(errors)
@@ -274,6 +321,13 @@ class Config:
             dump_mode=dump_mode,
             dump_all_users=opt("DUMP_ALL_USERS", "0").lower() in ("1", "true", "yes"),
             progress_update_interval=num("PROGRESS_UPDATE_INTERVAL", 4.0, 2.0, 60.0),
+            watermark_text=watermark_text,
+            watermark_image=watermark_image,
+            watermark_position=watermark_position,
+            watermark_opacity=num("WATERMARK_OPACITY", 0.6, 0.05, 1.0),
+            watermark_text_size=num("WATERMARK_SIZE", 4.0, 1.0, 20.0),
+            watermark_logo_width=num("WATERMARK_LOGO_WIDTH", 15.0, 3.0, 60.0),
+            watermark_font=watermark_font,
             secrets=secrets,
         )
 

@@ -92,6 +92,9 @@ Key optionals:
 | `MAX_INPUT_SIZE_MB` / `MAX_OUTPUT_SIZE_MB` | 4096 / 2000 | hard limits |
 | `AUTHORIZED_USERS` | empty = public | allowlist of user ids |
 | `OWNER_ONLY` | 0 | lock the bot to the owner |
+| `WATERMARK_TEXT` / `WATERMARK_IMAGE` | — | text and/or PNG logo burned into every local encode (empty = off) |
+| `WATERMARK_POSITION` / `WATERMARK_OPACITY` | tr / 0.6 | `tl` `tr` `bl` `br` `c`, and 0.05–1.0 |
+| `WATERMARK_SIZE` / `WATERMARK_LOGO_WIDTH` | 4 / 15 | text height % of shorter side, logo width % of width |
 | `SEEDR_AUTO_DELETE` | 1 | delete Seedr folder when episodes finish |
 
 Secrets are never logged — a redaction filter masks the bot token, API hash,

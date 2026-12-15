@@ -45,6 +45,12 @@ DUMP_MODE      = "copy"  # @param ["copy", "forward"]
 DUMP_ALL_USERS = False   # @param {type:"boolean"}
 
 # @markdown ---
+# @markdown ### 💧 Watermark (empty = none)
+WATERMARK_TEXT     = ""    # @param {type:"string"}
+WATERMARK_POSITION = "tr"  # @param ["tr", "tl", "br", "bl", "c"]
+WATERMARK_OPACITY  = "0.6" # @param {type:"string"}
+
+# @markdown ---
 # @markdown ### ⚙️ Encoding & limits
 PREFERRED_SUB_LANG       = ""        # @param {type:"string"}
 DEFAULT_PRESET           = "veryfast" # @param ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
@@ -318,6 +324,9 @@ def _collect_env() -> dict[str, str]:
         "DUMP_MODE": _secret("DUMP_MODE", DUMP_MODE),
         "DUMP_ALL_USERS": "1" if (DUMP_ALL_USERS or _secret("DUMP_ALL_USERS") in ("1", "true", "True")) else "0",
         "PREFERRED_SUB_LANG": _secret("PREFERRED_SUB_LANG", PREFERRED_SUB_LANG),
+        "WATERMARK_TEXT": _secret("WATERMARK_TEXT", WATERMARK_TEXT),
+        "WATERMARK_POSITION": _secret("WATERMARK_POSITION", WATERMARK_POSITION),
+        "WATERMARK_OPACITY": _secret("WATERMARK_OPACITY", WATERMARK_OPACITY),
         "DEFAULT_PRESET": _secret("DEFAULT_PRESET", DEFAULT_PRESET),
         "DEFAULT_CRF": _secret_int("DEFAULT_CRF", DEFAULT_CRF, 0, 51),
         "MAX_CONCURRENT_ENCODES": _secret_int("MAX_CONCURRENT_ENCODES", MAX_CONCURRENT_ENCODES, 1, 8),
@@ -337,7 +346,9 @@ def _collect_env() -> dict[str, str]:
     for opt in ("SEEDR_AUTO_DELETE", "SEEDR_POLL_INTERVAL", "SEEDR_TIMEOUT_HOURS",
                 "MIN_FREE_DISK_GB", "JOB_TIMEOUT_HOURS", "JOB_RETENTION_HOURS",
                 "DEFAULT_VIDEO_CODEC", "DEFAULT_AUDIO_CODEC", "DEFAULT_RESOLUTION",
-                "FALLBACK_FONT", "PROGRESS_UPDATE_INTERVAL"):
+                "FALLBACK_FONT", "PROGRESS_UPDATE_INTERVAL",
+                "WATERMARK_IMAGE", "WATERMARK_SIZE", "WATERMARK_LOGO_WIDTH",
+                "WATERMARK_FONT"):
         val = _secret(opt)
         if val:
             env[opt] = val

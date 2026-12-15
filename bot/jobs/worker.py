@@ -562,12 +562,35 @@ def _relpath_for_filter(path: Path, work: Path) -> str:
         return str(path)
 
 
+def _apply_watermark(plan: EncodePlan, cfg, media: MediaInfo) -> None:
+    """Copy the configured watermark into the plan (no-op when unset or when
+    the video is stream-copied, since a watermark needs re-encoding)."""
+    if plan.video_codec == "copy" or not (cfg.watermark_text or cfg.watermark_image):
+        return
+    vs = media.main_video
+    if plan.letterbox:
+        ow, oh = plan.letterbox
+    elif plan.width and plan.height:
+        ow, oh = plan.width, plan.height
+    else:
+        ow, oh = (vs.width, vs.height) if vs else (0, 0)
+    plan.wm_text = cfg.watermark_text
+    plan.wm_image = cfg.watermark_image
+    plan.wm_position = cfg.watermark_position
+    plan.wm_opacity = cfg.watermark_opacity
+    plan.wm_text_size_pct = cfg.watermark_text_size
+    plan.wm_logo_width_pct = cfg.watermark_logo_width
+    plan.wm_font = cfg.watermark_font
+    plan.wm_out_width, plan.wm_out_height = ow, oh
+
+
 async def _run_encode(rt: Runtime, job: Job, plan: EncodePlan, media: MediaInfo,
                       input_path: Path, output_path: Path, work: Path,
                       token: CancelToken, reporter: ProgressReporter,
                       started: float, style: str = "A",
                       with_subs: bool = False) -> None:
     cfg = rt.config
+    _apply_watermark(plan, cfg, media)
     duration = media.duration or 1.0
     rel_input = _relpath_for_filter(input_path, work)
     rel_output = _relpath_for_filter(output_path, work)

@@ -104,3 +104,40 @@ def test_hevc_gets_hvc1_tag():
 def test_progress_pipe_always_present():
     args = build_encode_args(_plan(), "i.mkv", "o.mp4")
     assert "-progress" in args and "pipe:1" in args
+
+
+# ── Watermark ────────────────────────────────────────────────────────────
+
+def test_no_watermark_by_default():
+    vf = build_video_filter(_plan(width=1280, height=720))
+    assert "drawtext" not in vf and "movie" not in vf
+
+
+def test_text_watermark_after_subtitles_before_format():
+    plan = _plan(width=1280, height=720, subtitle_mode="hard",
+                 subtitle_path="subtitles/sub.ass",
+                 wm_text="@Chan", wm_out_width=1280, wm_out_height=720)
+    vf = build_video_filter(plan)
+    assert vf.index("subtitles=") < vf.index("drawtext=") < vf.index("format=")
+    assert "fontsize=29" in vf            # 4% of 720
+
+
+def test_text_watermark_escapes_special_chars():
+    from bot.services.ffmpeg import escape_drawtext_text
+    out = escape_drawtext_text("a:b,c'd;e")
+    assert "\\\\:" in out and "\\," in out and "\\'" in out and "\\;" in out
+    assert "\n" not in escape_drawtext_text("two\nlines")
+
+
+def test_logo_watermark_uses_labelled_graph():
+    plan = _plan(wm_image="/logo.png", wm_position="br",
+                 wm_out_width=1280, wm_out_height=720)
+    vf = build_video_filter(plan)
+    assert vf.startswith("movie=") and "[in]" in vf and vf.endswith("[out]")
+    assert "overlay=x=W-w" in vf
+    assert "scale=192:-2" in vf           # 15% of 1280
+
+
+def test_watermark_ignored_for_stream_copy():
+    plan = _plan(video_codec="copy", wm_text="x", wm_image="/l.png")
+    assert build_video_filter(plan) == ""
