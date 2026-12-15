@@ -36,6 +36,14 @@ SEEDR_PROXY    = ""  # @param {type:"string"}
 FC_API_KEYS = ""  # @param {type:"string"}
 
 # @markdown ---
+# @markdown ### 🗜️ FreeConvert (compress)
+# @markdown API key(s) for the ☁️ FC Compress button and /ccompress,
+# @markdown comma-separated. Empty = reuse FC_API_KEYS.
+FC_COMPRESSE = ""  # @param {type:"string"}
+# @markdown Optional CloudConvert key(s), used as a fallback for compression.
+CLOUDCONVERT_API_KEYS = ""  # @param {type:"string"}
+
+# @markdown ---
 # @markdown ### 📦 Dump channels
 # @markdown Every uploaded file is also copied to these channels. The bot must
 # @markdown be an ADMIN there. Ids like -1001234567890, separated by spaces/commas.
@@ -320,6 +328,8 @@ def _collect_env() -> dict[str, str]:
         "SEEDR_PASSWORD": _secret("SEEDR_PASSWORD", SEEDR_PASSWORD),
         "SEEDR_PROXY": _normalize_proxy(_secret("SEEDR_PROXY", SEEDR_PROXY)),
         "FC_API_KEYS": _secret("FC_API_KEYS", FC_API_KEYS),
+        "FC_COMPRESSE": _secret("FC_COMPRESSE", FC_COMPRESSE),
+        "CLOUDCONVERT_API_KEYS": _secret("CLOUDCONVERT_API_KEYS", CLOUDCONVERT_API_KEYS),
         "DUMP_CHANNELS": _secret("DUMP_CHANNELS", DUMP_CHANNELS),
         "DUMP_MODE": _secret("DUMP_MODE", DUMP_MODE),
         "DUMP_ALL_USERS": "1" if (DUMP_ALL_USERS or _secret("DUMP_ALL_USERS") in ("1", "true", "True")) else "0",
@@ -421,6 +431,10 @@ def _print_summary(env: dict[str, str]) -> None:
     _log("OK" if n_seedr else "INFO", f"Seedr accounts: {n_seedr}")
     _log("OK" if n_fc else "INFO", f"FreeConvert keys: {n_fc}"
          + ("" if n_fc else " (☁️ FC hardsub flows disabled)"))
+    n_fcc = len([k for k in env["FC_COMPRESSE"].split(",") if k.strip()])
+    _log("OK" if (n_fcc or n_fc) else "INFO",
+         f"FreeConvert compress keys: {n_fcc}"
+         + ("" if n_fcc else " (falls back to FC_API_KEYS)"))
     n_dump = len(env["DUMP_CHANNELS"].replace(",", " ").split())
     if n_dump:
         scope = "everyone's uploads" if env["DUMP_ALL_USERS"] == "1" else "your uploads only"
