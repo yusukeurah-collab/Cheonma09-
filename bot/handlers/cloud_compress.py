@@ -277,7 +277,7 @@ async def process_cloud_compress(client, chat_id: int, user_id: int, status, *,
                 pass
 
         wm = WatermarkSettings.from_env()
-        if wm.enabled:
+        if wm.cloud_enabled:
             await _safe_edit(status, "💧 Ajout du watermark…")
             path = await apply_watermark(
                 path, wm, ffmpeg=os.environ.get("FFMPEG_PATH") or "ffmpeg",

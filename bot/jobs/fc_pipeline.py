@@ -364,7 +364,7 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         token.raise_if_cancelled()
         # FreeConvert returns a finished file: add the watermark locally.
         wm = WatermarkSettings.from_config(cfg)
-        if wm.enabled and output_path.exists():
+        if wm.cloud_enabled and output_path.exists():
             await apply_watermark(output_path, wm, ffmpeg=cfg.ffmpeg_path,
                                   ffprobe=cfg.ffprobe_path)
         out_size = output_path.stat().st_size if output_path.exists() else 0

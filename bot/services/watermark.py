@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +25,43 @@ from bot.services.ffmpeg import WATERMARK_POSITIONS, build_video_filter
 log = logging.getLogger(__name__)
 
 _TIMEOUT_S = 2 * 3600
+_X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
+                 "medium")
+
+
+def _env_off(name: str, default: str = "1") -> bool:
+    return (os.environ.get(name) or default).strip().lower() in (
+        "0", "off", "no", "false")
+
+
+def cloud_watermark_enabled() -> bool:
+    """WATERMARK_CLOUD=0 disables the watermark on FreeConvert/CloudConvert
+    results (the local encodes keep it)."""
+    return not _env_off("WATERMARK_CLOUD")
+
+
+def _speed_from_env() -> tuple[str, int]:
+    """(x264 preset, crf). Defaults favour speed: ultrafast is about 2-3x
+    quicker than veryfast, at the price of a somewhat bigger file."""
+    preset = (os.environ.get("WATERMARK_PRESET") or "ultrafast").strip().lower()
+    if preset not in _X264_PRESETS:
+        preset = "ultrafast"
+    try:
+        crf = int(os.environ.get("WATERMARK_CRF") or 24)
+    except ValueError:
+        crf = 24
+    return preset, min(35, max(16, crf))
+
+
+def _use_gpu() -> bool:
+    """Try NVENC when an NVIDIA GPU is present (Colab GPU runtime), unless
+    WATERMARK_GPU=0. WATERMARK_GPU=1 forces the attempt. Falls back to x264."""
+    mode = (os.environ.get("WATERMARK_GPU") or "auto").strip().lower()
+    if mode in ("0", "off", "no", "false"):
+        return False
+    if mode in ("1", "on", "yes", "true"):
+        return True
+    return shutil.which("nvidia-smi") is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +77,11 @@ class WatermarkSettings:
     @property
     def enabled(self) -> bool:
         return bool(self.text or self.image)
+
+    @property
+    def cloud_enabled(self) -> bool:
+        """Watermark wanted on files that come back from the cloud."""
+        return self.enabled and cloud_watermark_enabled()
 
     @classmethod
     def from_config(cls, cfg) -> "WatermarkSettings":
@@ -109,7 +152,7 @@ async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
             log.warning("watermark skipped: no video stream in %s", path)
             return path
         plan = EncodePlan(
-            video_codec="libx264", preset="veryfast", crf=21,
+            video_codec="libx264", pix_fmt="yuv420p",
             wm_text=settings.text, wm_image=settings.image,
             wm_position=settings.position, wm_opacity=settings.opacity,
             wm_text_size_pct=settings.text_size,
@@ -117,20 +160,34 @@ async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
             wm_out_width=width, wm_out_height=height,
         )
         vf = build_video_filter(plan)
-        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", path,
-               "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
-               "-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
-               "-crf", "21", "-pix_fmt", "yuv420p",
-               "-c:a", "copy", "-c:s", "copy", "-movflags", "+faststart", tmp]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE)
-        try:
-            _, err = await asyncio.wait_for(proc.communicate(), _TIMEOUT_S)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise RuntimeError("watermark pass timed out")
-        if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+        preset, crf = _speed_from_env()
+        x264 = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                "-threads", "0"]
+        nvenc = ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf + 1),
+                 "-b:v", "0"]
+        attempts = ([nvenc] if _use_gpu() else []) + [x264]
+
+        err = b""
+        for video_args in attempts:
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                   "-i", path, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                   "-vf", vf, *video_args, "-pix_fmt", "yuv420p",
+                   "-c:a", "copy", "-c:s", "copy",
+                   "-movflags", "+faststart", tmp]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE)
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), _TIMEOUT_S)
+            except asyncio.TimeoutError:
+                proc.kill()
+                raise RuntimeError("watermark pass timed out")
+            if (proc.returncode == 0 and os.path.isfile(tmp)
+                    and os.path.getsize(tmp) > 0):
+                break
+            log.info("watermark attempt with %s failed, trying next",
+                     video_args[1])
+        else:
             raise RuntimeError((err or b"").decode(errors="replace")[-300:])
         os.replace(tmp, path)
         return path
