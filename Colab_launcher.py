@@ -91,6 +91,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -230,6 +231,62 @@ def _install_system_packages() -> None:
     else:
         _log("WARN", "FFmpeg has NO 'subtitles' filter (libass): hardsub will fail")
     _log("OK", "System packages ready")
+
+
+_NVENC_TEST = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+               "-i", "color=c=black:s=256x144:r=25:d=0.4", "-c:v", "h264_nvenc",
+               "-preset", "p1", "-pix_fmt", "yuv420p", "-f", "null", "-"]
+
+
+def _nvenc_works() -> bool:
+    try:
+        return subprocess.run(_NVENC_TEST, capture_output=True,
+                              timeout=30).returncode == 0
+    except Exception:
+        return False
+
+
+def _setup_gpu_encoder() -> None:
+    """GPU runtime: make FFmpeg's NVENC usable. Best effort — never fatal."""
+    if shutil.which("nvidia-smi") is None:
+        _log("INFO", "No GPU (CPU runtime): video encoding runs on the CPU. "
+                     "For the GPU: Runtime → Change runtime type → GPU.")
+        return
+    q = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version",
+                        "--format=csv,noheader"], capture_output=True, text=True)
+    first = (q.stdout.strip().splitlines() or [""])[0]
+    name, _, driver = (p.strip() for p in first.partition(","))
+    _log("OK", f"GPU detected: {name or '?'} (driver {driver or '?'})")
+    if _nvenc_works():
+        _log("OK", "NVENC works — /mp4 and /watermark will encode on the GPU")
+        return
+    major = driver.split(".")[0] if driver else ""
+    if not major.isdigit():
+        _log("WARN", "NVENC unavailable and the driver version is unknown — CPU encoding")
+        return
+    _log("STEP", f"NVENC unavailable — fetching libnvidia-encode-{major} …")
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="nvenc_"))
+        subprocess.run(f"cd {tmp} && apt-get download libnvidia-encode-{major}",
+                       shell=True, check=False, capture_output=True, timeout=180)
+        debs = list(tmp.glob("*.deb"))
+        if not debs:
+            _log("WARN", f"libnvidia-encode-{major} not downloadable — CPU encoding")
+            return
+        dest = Path("/usr/local/nvenc")
+        subprocess.run(["dpkg", "-x", str(debs[0]), str(dest)], check=False,
+                       capture_output=True, timeout=60)
+        libdir = dest / "usr/lib/x86_64-linux-gnu"
+        os.environ["LD_LIBRARY_PATH"] = (
+            f"{libdir}:{os.environ.get('LD_LIBRARY_PATH', '')}".rstrip(":"))
+    except Exception as exc:  # noqa: BLE001
+        _log("WARN", f"NVENC setup failed ({exc}) — CPU encoding")
+        return
+    if _nvenc_works():
+        _log("OK", "NVENC works now — /mp4 and /watermark will encode on the GPU")
+    else:
+        _log("WARN", "NVENC still unavailable — encoding stays on the CPU "
+                     "(send /gpu to the bot for details)")
 
 
 def _requirements_hash(repo: Path) -> str:
@@ -525,6 +582,7 @@ if PERSIST_ON_DRIVE or _secret("PERSIST_ON_DRIVE") == "1":
     _mount_drive()
 repo = _clone_or_update_repo()
 _install_system_packages()
+_setup_gpu_encoder()
 _install_python_packages(repo)
 _stop_previous_bot()
 env = _collect_env()

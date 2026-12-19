@@ -21,6 +21,7 @@ from pathlib import Path
 
 from bot.services.encoding import EncodePlan
 from bot.services.ffmpeg import WATERMARK_POSITIONS, build_video_filter
+from bot.services.gpu import gpu_status
 
 log = logging.getLogger(__name__)
 
@@ -239,6 +240,23 @@ async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
 
 
 # ── One-pass "simple MP4" conversion (watermark in the same encode) ──────
+_ENC_SEM: "asyncio.Semaphore | None" = None
+
+
+def encode_slot() -> "asyncio.Semaphore":
+    """Shared limit for /mp4 and /watermark encodes (MP4_CONCURRENT_ENCODES,
+    default 1): on Colab's 2 CPU cores two parallel encodes are each twice as
+    slow, so extra jobs wait their turn instead."""
+    global _ENC_SEM
+    if _ENC_SEM is None:
+        try:
+            n = int(os.environ.get("MP4_CONCURRENT_ENCODES") or 1)
+        except ValueError:
+            n = 1
+        _ENC_SEM = asyncio.Semaphore(max(1, n))
+    return _ENC_SEM
+
+
 _MP4_AUDIO_COPY = ("aac", "mp3", "ac3", "eac3")
 
 
@@ -254,7 +272,8 @@ async def _probe_streams(path: str, ffprobe: str) -> dict:
 
 async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
                      max_height: int | None = None, ffmpeg: str = "ffmpeg",
-                     ffprobe: str = "ffprobe", progress_cb=None) -> None:
+                     ffprobe: str = "ffprobe", progress_cb=None,
+                     on_engine=None) -> str:
     """Convert any video to a plain MP4 (H.264 + AAC) and burn the watermark
     in the SAME encode. Raises RuntimeError on failure (unlike apply_watermark).
 
@@ -263,6 +282,10 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
     - video is stream-copied when nothing needs to change (H.264 8-bit, no
       watermark, no resize), which makes the conversion almost instant;
     - `max_height` only ever shrinks the picture.
+    - uses the GPU (NVENC + CUDA decoding) when FFmpeg can really use it,
+      otherwise x264 on the CPU; `on_engine(label)` is awaited at the start of
+      each attempt so the UI can show what is running. Returns the label of
+      the engine that succeeded.
     """
     data = await _probe_streams(src, ffprobe)
     streams = data.get("streams") or []
@@ -301,25 +324,36 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
                   ["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
     common = ["-sn", "-dn", "-map_chapters", "-1", "-map_metadata", "-1"]
 
+    # attempts: (label, input options, video args)
     if copy_video:
-        attempts = [["-c:v", "copy"]]
+        attempts = [("Copie directe (sans réencodage)", [], ["-c:v", "copy"])]
         vf_args: list[str] = []
     else:
         preset, crf = _speed_from_env()
         x264 = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
                 "-threads", "0", "-pix_fmt", "yuv420p"]
-        nvenc = ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf + 1),
-                 "-b:v", "0", "-pix_fmt", "yuv420p"]
-        attempts = ([nvenc] if _use_gpu() else []) + [x264]
+        attempts = []
+        gpu = await gpu_status(ffmpeg)
+        if gpu.nvenc_ok:
+            nvenc = ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr",
+                     "-cq", str(crf + 2), "-b:v", "0", "-pix_fmt", "yuv420p"]
+            attempts += [(gpu.label, ["-hwaccel", "cuda"], nvenc),
+                         (gpu.label, [], nvenc)]
+        attempts.append((f"CPU x264 · {preset}", [], x264))
         vf_args = ["-vf", build_video_filter(plan)]
 
     tmp = dst + ".part.mp4"
     err = b""
     try:
-        for video_args in attempts:
+        for label, in_opts, video_args in attempts:
+            if on_engine:
+                try:
+                    await on_engine(label)
+                except Exception:  # noqa: BLE001
+                    pass
             cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats",
-                   "-progress", "pipe:1", "-y", "-i", src, *maps, *common,
-                   *vf_args, *video_args, *audio_args,
+                   "-progress", "pipe:1", "-y", *in_opts, "-i", src, *maps,
+                   *common, *vf_args, *video_args, *audio_args,
                    "-movflags", "+faststart", tmp]
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=asyncio.subprocess.PIPE,
@@ -343,9 +377,9 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
             if (proc.returncode == 0 and os.path.isfile(tmp)
                     and os.path.getsize(tmp) > 0):
                 os.replace(tmp, dst)
-                return
-            log.info("mp4 encode attempt with %s failed, trying next",
-                     video_args[1])
+                return label
+            log.info("mp4 encode attempt (%s) failed, trying next: %s",
+                     label, (err or b"").decode(errors="replace")[-160:])
         raise RuntimeError("Conversion MP4 échouée : "
                            + (err or b"").decode(errors="replace")[-300:])
     finally:

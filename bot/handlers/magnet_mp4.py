@@ -24,7 +24,7 @@ from bot.handlers.cloud_compress import (
     _send_like_bot)
 from bot.services import torrent_dl as td
 from bot.services.smart_rename import build_final_name, resolution_label
-from bot.services.watermark import WatermarkSettings, encode_mp4
+from bot.services.watermark import WatermarkSettings, encode_mp4, encode_slot
 from bot.ui.panels import _fr_size
 from bot.utils.validation import MAGNET_IN_TEXT, ValidationError, validate_magnet
 
@@ -36,8 +36,11 @@ MAX_BUTTONS = 20
 
 USAGE = (
     "🧲 <b>Torrent → MP4</b> (sans Seedr)\n\n"
-    "<code>/mp4 magnet:?xt=urn:btih:…</code>\n"
-    "<code>/mp4 magnet:?xt=urn:btih:… 720</code>  (réduit à 720p max)\n\n"
+    "<code>/mp4 magnet:?xt=urn:btih:…</code>  → 720p max, rapide\n"
+    "<code>/mp4 magnet:?… 480</code>  → plus petit et encore plus rapide\n"
+    "<code>/mp4 magnet:?… orig</code>  → résolution d'origine (plus lent)\n"
+    "<code>/mp4 magnet:?… sans</code>  → sans watermark (quasi instantané si la "
+    "vidéo est déjà en H.264)\n\n"
     "Tu peux aussi répondre à un message contenant le magnet avec /mp4.\n"
     "Le bot télécharge la vidéo, la convertit en MP4 et ajoute ton watermark "
     "en même temps. Sous-titres non inclus."
@@ -45,6 +48,23 @@ USAGE = (
 
 # token → state of a torrent waiting for the user to pick a file
 _PENDING: dict[str, dict] = {}
+
+
+def _default_height() -> int | None:
+    """MP4_MAX_HEIGHT (default 720): fewer pixels = a much faster encode.
+    "0" or "orig" keeps the original resolution."""
+    raw = (os.environ.get("MP4_MAX_HEIGHT") or "720").strip().lower()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+
+def parse_mp4_args(words: list[str]) -> tuple[int | None, bool]:
+    """(max height or None = original, no_watermark) from the extra words."""
+    words = [w.lower() for w in words]
+    height = next((int(w) for w in words if w in HEIGHTS), None)
+    if height is None and not any(w in ("orig", "original") for w in words):
+        height = _default_height()
+    no_wm = any(w in ("sans", "nowm", "sanswm") for w in words)
+    return height, no_wm
 
 
 def _base_dir() -> str:
@@ -84,23 +104,24 @@ async def mp4_cmd(client: Client, message: Message) -> None:
     except ValidationError as exc:
         await message.reply_text(f"⚠️ {exc}")
         return
-    args = text.replace(magnet, " ").split()[1:]
-    height = next((int(a) for a in args if a in HEIGHTS), None)
+    height, no_wm = parse_mp4_args(text.replace(magnet, " ").split()[1:])
 
     status = await message.reply_text("🧲 Récupération des infos du torrent…")
     await run_magnet_job(client, message.chat.id, user_id, status,
-                         magnet=magnet, height=height)
+                         magnet=magnet, height=height, no_wm=no_wm)
 
 
 # ── job runner (cancellable like the cloud compression) ──────────────────
 async def run_magnet_job(client, chat_id: int, user_id: int, status, *,
-                         magnet: str, height: int | None, work: str | None = None,
+                         magnet: str, height: int | None, no_wm: bool = False,
+                         work: str | None = None,
                          torrent_path: str | None = None,
                          chosen: "td.TorrentFile | None" = None) -> None:
     token = secrets.token_hex(4)
     task = asyncio.ensure_future(_process(
         client, chat_id, user_id, status, magnet=magnet, height=height,
-        work=work, torrent_path=torrent_path, chosen=chosen, token=token))
+        no_wm=no_wm, work=work, torrent_path=torrent_path, chosen=chosen,
+        token=token))
     _ACTIVE[token] = task
     _OWNERS[token] = user_id
     try:
@@ -117,13 +138,13 @@ async def run_magnet_job(client, chat_id: int, user_id: int, status, *,
 
 
 async def _process(client, chat_id: int, user_id: int, status, *, magnet: str,
-                   height: int | None, work: str | None,
+                   height: int | None, no_wm: bool, work: str | None,
                    torrent_path: str | None, chosen, token: str) -> None:
     aria2c = os.environ.get("ARIA2C_PATH") or "aria2c"
     ffmpeg = os.environ.get("FFMPEG_PATH") or "ffmpeg"
     ffprobe = os.environ.get("FFPROBE_PATH") or "ffprobe"
     trackers = td.trackers_from_env()
-    wm = WatermarkSettings.from_env()
+    wm = WatermarkSettings() if no_wm else WatermarkSettings.from_env()
     started = time.monotonic()
 
     if work is None:
@@ -156,7 +177,7 @@ async def _process(client, chat_id: int, user_id: int, status, *, magnet: str,
         if chosen is None:
             if len(videos) > 1:
                 keep_work = await _ask_which(status, user_id, chat_id, magnet,
-                                             height, work, torrent_path,
+                                             height, no_wm, work, torrent_path,
                                              tname, videos)
                 return
             chosen = videos[0]
@@ -194,8 +215,19 @@ async def _process(client, chat_id: int, user_id: int, status, *, magnet: str,
             output_ext="mp4")
         out = os.path.join(work, out_name)
         enc_cb = panel.cb(steps[2])
-        await encode_mp4(src, out, wm, max_height=height, ffmpeg=ffmpeg,
-                         ffprobe=ffprobe, progress_cb=enc_cb)
+
+        async def on_engine(label: str) -> None:
+            panel.engine_line = f"FFmpeg · {label}"
+            await panel.render(force=True)
+
+        slot = encode_slot()
+        if slot.locked():
+            panel.engine_line = "⏳ En attente d'un autre encodage…"
+            await panel.render(force=True)
+        async with slot:
+            await encode_mp4(src, out, wm, max_height=height, ffmpeg=ffmpeg,
+                             ffprobe=ffprobe, progress_cb=enc_cb,
+                             on_engine=on_engine)
         os.remove(src)                      # free the disk before the upload
 
         limit_mb = int(os.environ.get("MAX_OUTPUT_SIZE_MB") or 2000)
@@ -227,7 +259,7 @@ async def _process(client, chat_id: int, user_id: int, status, *, magnet: str,
 
 
 async def _ask_which(status, user_id: int, chat_id: int, magnet: str,
-                     height: int | None, work: str, torrent_path: str,
+                     height: int | None, no_wm: bool, work: str, torrent_path: str,
                      tname: str, videos: list) -> bool:
     """Several videos: let the user pick one. Returns True (work dir kept)."""
     tok = secrets.token_hex(4)
@@ -250,7 +282,8 @@ async def _ask_which(status, user_id: int, chat_id: int, magnet: str,
     loop = asyncio.get_running_loop()
     _PENDING[tok] = {
         "user_id": user_id, "chat_id": chat_id, "magnet": magnet,
-        "height": height, "work": work, "torrent_path": torrent_path,
+        "height": height, "no_wm": no_wm, "work": work,
+        "torrent_path": torrent_path,
         "videos": {f.index: f for f in shown},
         "timer": loop.call_later(PENDING_TTL, _expire, tok, status),
     }
@@ -289,6 +322,7 @@ async def mpf_choose(client: Client, cb: CallbackQuery) -> None:
             await cb.answer("C'est parti !")
             asyncio.ensure_future(run_magnet_job(
                 client, st["chat_id"], st["user_id"], cb.message,
-                magnet=st["magnet"], height=st["height"], work=st["work"],
+                magnet=st["magnet"], height=st["height"], no_wm=st["no_wm"],
+                work=st["work"],
                 torrent_path=st["torrent_path"], chosen=chosen))
     raise StopPropagation

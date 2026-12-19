@@ -26,7 +26,7 @@ from bot.handlers.cloud_compress import (
     _ACTIVE, _CANCELLED, _OWNERS, _CloudPanel, _allowed, _find_media,
     _safe_edit, _send_like_bot, _source_name)
 from bot.services.ffmpeg import WATERMARK_POSITIONS
-from bot.services.watermark import WatermarkSettings, encode_mp4
+from bot.services.watermark import WatermarkSettings, encode_mp4, encode_slot
 from bot.ui.panels import _fr_size
 from bot.utils.validation import ValidationError, validate_download_url
 
@@ -160,8 +160,19 @@ async def _process(client, chat_id: int, user_id: int, status, *, url: str,
         await panel.enter("Watermark")
         out_name = os.path.splitext(name)[0] + ".mp4"
         out = os.path.join(work, out_name)
-        await encode_mp4(src, out, wm, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                         progress_cb=panel.cb("Watermark"))
+
+        async def on_engine(label: str) -> None:
+            panel.engine_line = f"FFmpeg · {label}"
+            await panel.render(force=True)
+
+        slot = encode_slot()
+        if slot.locked():
+            panel.engine_line = "⏳ En attente d'un autre encodage…"
+            await panel.render(force=True)
+        async with slot:
+            await encode_mp4(src, out, wm, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                             progress_cb=panel.cb("Watermark"),
+                             on_engine=on_engine)
         os.remove(src)
 
         limit_mb = int(os.environ.get("MAX_OUTPUT_SIZE_MB") or 2000)

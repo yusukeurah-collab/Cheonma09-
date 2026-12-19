@@ -42,3 +42,10 @@ def test_bad_torrent_raises_readable_error():
     except td.TorrentError:
         return
     raise AssertionError("expected TorrentError")
+
+
+def test_gpu_failure_explanations():
+    from bot.services.gpu import explain_failure
+    assert "libnvidia-encode" in explain_failure(
+        "Cannot load libnvidia-encode.so.1", gpu_seen=True)
+    assert "runtime GPU" in explain_failure("Cannot load libcuda.so.1", gpu_seen=False)
