@@ -29,17 +29,6 @@ _X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
                  "medium")
 
 
-def _env_off(name: str, default: str = "1") -> bool:
-    return (os.environ.get(name) or default).strip().lower() in (
-        "0", "off", "no", "false")
-
-
-def cloud_watermark_enabled() -> bool:
-    """WATERMARK_CLOUD=0 disables the watermark on FreeConvert/CloudConvert
-    results (the local encodes keep it)."""
-    return not _env_off("WATERMARK_CLOUD")
-
-
 def _speed_from_env() -> tuple[str, int]:
     """(x264 preset, crf). Defaults favour speed: ultrafast is about 2-3x
     quicker than veryfast, at the price of a somewhat bigger file."""
@@ -77,11 +66,6 @@ class WatermarkSettings:
     @property
     def enabled(self) -> bool:
         return bool(self.text or self.image)
-
-    @property
-    def cloud_enabled(self) -> bool:
-        """Watermark wanted on files that come back from the cloud."""
-        return self.enabled and cloud_watermark_enabled()
 
     @classmethod
     def from_config(cls, cfg) -> "WatermarkSettings":

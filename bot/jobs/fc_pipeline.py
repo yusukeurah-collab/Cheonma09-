@@ -33,7 +33,6 @@ from bot.services.house_style import NO_CHANGE_KEY, STYLE_PRESET_LABELS
 from bot.services.seedr import SeedrClient
 from bot.services.subtitles import SubtitleError, prepare_subtitle_file
 from bot.services.thumbnail import make_thumbnails
-from bot.services.watermark import WatermarkSettings, apply_watermark
 from bot.services.upload import (
     build_caption, should_send_as_video, upload_file,
 )
@@ -362,11 +361,6 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
             return
         seen_paths.add(str(output_path))
         token.raise_if_cancelled()
-        # FreeConvert returns a finished file: add the watermark locally.
-        wm = WatermarkSettings.from_config(cfg)
-        if wm.cloud_enabled and output_path.exists():
-            await apply_watermark(output_path, wm, ffmpeg=cfg.ffmpeg_path,
-                                  ffprobe=cfg.ffprobe_path)
         out_size = output_path.stat().st_size if output_path.exists() else 0
         if out_size == 0:
             if not multi:

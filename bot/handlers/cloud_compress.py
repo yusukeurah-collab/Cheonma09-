@@ -30,7 +30,6 @@ from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
 from bot.services import freeconvert as fc
 from bot.services.cloudconvert import compress_with_fallback
 from bot.services.smart_rename import build_final_name, resolution_label
-from bot.services.watermark import WatermarkSettings, apply_watermark
 from bot.ui.panels import cloud_panel
 
 log = logging.getLogger(__name__)
@@ -345,12 +344,8 @@ async def _process_cloud_compress(client, chat_id: int, user_id: int, status, *,
         await _safe_edit(status, msg)
         return False, msg
 
-    wm = WatermarkSettings.from_env()
-    use_wm = wm.cloud_enabled
-    steps = ([] if url else ["Téléchargement"]) + ["Compression cloud", "Réception"]
-    if use_wm:
-        steps.append("Watermark")
-    steps.append("Envoi Telegram")
+    steps = ([] if url else ["Téléchargement"]) + ["Compression cloud", "Réception",
+                                                    "Envoi Telegram"]
     prof = fc.QUALITY_PROFILES[fc.normalize_quality_profile(profile)]
     size_label = SIZE_LABELS.get(size_key, size_key)
     provider_label = "FreeConvert" if fc_keys else "CloudConvert"
@@ -405,13 +400,6 @@ async def _process_cloud_compress(client, chat_id: int, user_id: int, status, *,
 
         provider_label = "CloudConvert" if provider == "cloudconvert" else "FreeConvert"
         panel.engine_line = f"{provider_label} · {prof.speed}"
-        if use_wm:
-            await panel.enter("Watermark")
-            path = await apply_watermark(
-                path, wm, ffmpeg=os.environ.get("FFMPEG_PATH") or "ffmpeg",
-                ffprobe=os.environ.get("FFPROBE_PATH") or "ffprobe",
-                progress_cb=panel.cb("Watermark"))
-
         await panel.enter("Envoi Telegram")
         out_size = os.path.getsize(path)
         plan = f"{provider_label} · {'Original' if size_key == 'orig' else size_key + 'p'} · {profile}"

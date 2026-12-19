@@ -54,6 +54,7 @@ DUMP_ALL_USERS = False   # @param {type:"boolean"}
 
 # @markdown ---
 # @markdown ### 💧 Watermark (empty = none)
+# @markdown Used by /watermark, /mp4 and local encodes. NOT by FreeConvert/CloudConvert.
 WATERMARK_TEXT     = ""    # @param {type:"string"}
 WATERMARK_POSITION = "tr"  # @param ["tr", "tl", "br", "bl", "c"]
 WATERMARK_OPACITY  = "0.6" # @param {type:"string"}
@@ -359,7 +360,7 @@ def _collect_env() -> dict[str, str]:
                 "FALLBACK_FONT", "PROGRESS_UPDATE_INTERVAL",
                 "WATERMARK_IMAGE", "WATERMARK_SIZE", "WATERMARK_LOGO_WIDTH",
                 "WATERMARK_FONT", "WATERMARK_PRESET", "WATERMARK_CRF",
-                "WATERMARK_CLOUD", "WATERMARK_GPU", "MAGNET_TRACKERS"):
+                "WATERMARK_GPU", "MAGNET_TRACKERS"):
         val = _secret(opt)
         if val:
             env[opt] = val
