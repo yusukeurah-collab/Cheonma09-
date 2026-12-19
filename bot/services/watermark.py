@@ -124,30 +124,67 @@ class WatermarkSettings:
         )
 
 
-async def _frame_size(path: str, ffprobe: str) -> tuple[int, int]:
+async def _probe(path: str, ffprobe: str) -> tuple[int, int, float]:
+    """(width, height, duration_s) of the first video stream."""
     proc = await asyncio.create_subprocess_exec(
         ffprobe, "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height", "-of", "json", path,
+        "-show_entries", "stream=width,height:format=duration",
+        "-of", "json", path,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     out, _ = await proc.communicate()
-    streams = json.loads(out or b"{}").get("streams") or []
+    data = json.loads(out or b"{}")
+    streams = data.get("streams") or []
     if not streams:
-        return 0, 0
-    return int(streams[0].get("width") or 0), int(streams[0].get("height") or 0)
+        return 0, 0, 0.0
+    try:
+        dur = float((data.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        dur = 0.0
+    return int(streams[0].get("width") or 0), int(streams[0].get("height") or 0), dur
+
+
+async def _read_progress(stream, duration: float, cb) -> None:
+    """Parse `ffmpeg -progress pipe:1` and report (pct, info) to `cb`."""
+    block: dict[str, str] = {}
+    while True:
+        line = await stream.readline()
+        if not line:
+            return
+        key, _, val = line.decode(errors="ignore").strip().partition("=")
+        block[key] = val
+        if key != "progress":
+            continue
+        if cb and duration > 0:
+            try:
+                t_us = int(block.get("out_time_us") or block.get("out_time_ms") or 0)
+                size = int(block.get("total_size") or 0)
+            except ValueError:
+                t_us, size = 0, 0
+            pct = min(99.0, max(0.0, t_us / 1e6 / duration * 100))
+            try:
+                await cb(pct, {"speed": (block.get("speed") or "").strip(),
+                               "fps": (block.get("fps") or "").strip(),
+                               "size": size})
+            except Exception:  # noqa: BLE001 — UI errors never stop the encode
+                pass
+        block = {}
 
 
 async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
-                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe") -> str:
+                          ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe",
+                          progress_cb=None) -> str:
     """Burn the watermark into `path` (replaced in place). Returns the path.
 
     No-op when disabled. On any failure the original file is left untouched.
+    `progress_cb(pct, info)` (optional, async) gets the encode progress with
+    info = {"speed": "20.2x", "fps": "485", "size": bytes_written}.
     """
     path = str(path)
     if not settings.enabled or not os.path.isfile(path):
         return path
     tmp = path + ".wm" + (Path(path).suffix or ".mp4")
     try:
-        width, height = await _frame_size(path, ffprobe)
+        width, height, duration = await _probe(path, ffprobe)
         if not width or not height:
             log.warning("watermark skipped: no video stream in %s", path)
             return path
@@ -169,19 +206,34 @@ async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
 
         err = b""
         for video_args in attempts:
-            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats",
+                   "-progress", "pipe:1", "-y",
                    "-i", path, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
                    "-vf", vf, *video_args, "-pix_fmt", "yuv420p",
                    "-c:a", "copy", "-c:s", "copy",
                    "-movflags", "+faststart", tmp]
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.DEVNULL,
+                *cmd, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE)
+            prog = asyncio.ensure_future(
+                _read_progress(proc.stdout, duration, progress_cb))
+            errt = asyncio.ensure_future(proc.stderr.read())
             try:
-                _, err = await asyncio.wait_for(proc.communicate(), _TIMEOUT_S)
+                await asyncio.wait_for(proc.wait(), _TIMEOUT_S)
             except asyncio.TimeoutError:
                 proc.kill()
                 raise RuntimeError("watermark pass timed out")
+            except asyncio.CancelledError:      # user pressed ❌ Annuler
+                proc.kill()
+                raise
+            finally:
+                for t in (prog, errt):
+                    if not t.done():
+                        try:
+                            await asyncio.wait_for(asyncio.shield(t), 5)
+                        except Exception:  # noqa: BLE001
+                            t.cancel()
+            err = errt.result() if errt.done() and not errt.cancelled() else b""
             if (proc.returncode == 0 and os.path.isfile(tmp)
                     and os.path.getsize(tmp) > 0):
                 break

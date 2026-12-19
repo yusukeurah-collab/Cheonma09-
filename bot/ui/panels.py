@@ -311,3 +311,86 @@ def cancelled_panel(*, filename: str, job_id: str = "") -> str:
     if job_id:
         lines.append(f"🆔 <code>{escape(job_id)}</code>")
     return "\n".join(lines)
+
+
+# ── Cloud compression panel (FreeConvert / CloudConvert) ─────────────────
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨"
+
+
+def _fr_size(n: float | int) -> str:
+    """'30,5 Mo' style (French units, decimal comma)."""
+    n = float(n)
+    for unit in ("o", "Ko", "Mo", "Go"):
+        if n < 1024 or unit == "Go":
+            return (f"{int(n)} o" if unit == "o"
+                    else f"{n:.1f} {unit}".replace(".", ","))
+        n /= 1024
+    return f"{n:.1f} Go".replace(".", ",")
+
+
+def _fr_dur(secs: float) -> str:
+    """'11 s', '1 min 01', '1 h 02 min'."""
+    s = max(0, int(secs))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d}"
+    return f"{s // 3600} h {(s % 3600) // 60:02d} min"
+
+
+def step_line(steps: list[str], current: int) -> str:
+    """① ✓ ▸ ② ⚡ ▸ ③ · · <current step label>"""
+    parts = []
+    for i in range(len(steps)):
+        mark = _CIRCLED[i] if i < len(_CIRCLED) else str(i + 1)
+        if i < current:
+            parts.append(f"{mark} ✓")
+        elif i == current:
+            parts.append(f"{mark} ⚡")
+        else:
+            parts.append(mark)
+    label = steps[current] if 0 <= current < len(steps) else ""
+    return " ▸ ".join(parts) + f" · · <i>{escape(label)}</i>"
+
+
+def cloud_panel(*, size_label: str, steps: list[str], current: int,
+                filename: str, profile_line: str, engine_line: str,
+                source_size: int | None, pct: float | None,
+                elapsed: float, written: int | None = None,
+                speed_line: str = "", eta: float | None = None,
+                style: str = "A") -> str:
+    """Live panel for FreeConvert / CloudConvert compression (French).
+
+    Only shows what is really known: `pct=None` means the stage has no
+    measurable progress yet (empty bar, no percentage, no ETA).
+    """
+    lines = [
+        f"⚡ <b>COMPRESSION · {escape(size_label)}</b>",
+        "",
+        step_line(steps, current),
+        "",
+        f"🎞️ <code>{escape(short_name(filename))}</code>",
+        "",
+        f"🎛️ Profil : {escape(profile_line)}",
+        f"⚙️ Moteur : {escape(engine_line)}",
+    ]
+    if source_size:
+        lines.append(f"💾 Source : {_fr_size(source_size)}")
+    lines.append("")
+    lines.append(f"{bar(pct or 0.0, style)} "
+                 + (f"<b>{pct:.0f} %</b>" if pct is not None else "…"))
+    extra = []
+    if written:
+        extra.append(f"📦 Écrit : {_fr_size(written)}")
+        if pct and pct >= 5 and written:
+            extra.append(f"📉 Estimé : ~{_fr_size(written / (pct / 100))}")
+    if speed_line:
+        extra.append(f"🚄 Cadence : {escape(speed_line)}")
+    if extra:
+        lines.append("")
+        lines.extend(extra)
+    lines.append("")
+    if eta is not None and eta > 0:
+        lines.append(f"⏳ Reste ~{_fr_dur(eta)}")
+    lines.append(f"⏱ Écoulé {_fr_dur(elapsed)}")
+    return "\n".join(lines)

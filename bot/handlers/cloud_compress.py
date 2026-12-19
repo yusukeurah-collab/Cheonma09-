@@ -16,19 +16,22 @@ import asyncio
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from pyrogram import Client, enums, filters
-from pyrogram.types import CallbackQuery, Message
+from pyrogram import Client, StopPropagation, enums, filters
+from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
+                            InlineKeyboardMarkup, Message)
 
 from bot.services import freeconvert as fc
 from bot.services.cloudconvert import compress_with_fallback
 from bot.services.smart_rename import build_final_name, resolution_label
 from bot.services.watermark import WatermarkSettings, apply_watermark
+from bot.ui.panels import cloud_panel
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +58,87 @@ USAGE = (
     "Profils : fast · balanced · small · best"
 )
 
+SIZE_LABELS = {"360": "360p", "480": "480p SD", "720": "720p HD",
+               "1080": "1080p FHD", "orig": "Original"}
+
 _background: set[asyncio.Task] = set()
+
+# Running compressions, keyed by the token carried by the ❌ Annuler button.
+_ACTIVE: dict[str, "asyncio.Future"] = {}
+_OWNERS: dict[str, int] = {}
+_CANCELLED: set[str] = set()
+
+
+class _CloudPanel:
+    """Live French panel (steps, bar, cadence, ETA, ❌ Annuler) kept on the
+    `status` message. Edits are throttled; a change of step is shown at once."""
+
+    def __init__(self, status, token: str, *, steps: list[str], size_label: str,
+                 filename: str, profile_line: str, engine_line: str,
+                 source_size: int | None = None) -> None:
+        self.status = status
+        self.steps = steps
+        self.size_label = size_label
+        self.filename = filename
+        self.profile_line = profile_line
+        self.engine_line = engine_line
+        self.source_size = source_size
+        self.started = time.monotonic()
+        self.stage = 0
+        self.stage_started = self.started
+        self.pct: float | None = None
+        self.written: int | None = None
+        self.speed = ""
+        self.eta: float | None = None
+        self._last = 0.0
+        self.markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Annuler", callback_data=f"ccx:{token}")]])
+
+    async def render(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last < 4:
+            return
+        self._last = now
+        text = cloud_panel(
+            size_label=self.size_label, steps=self.steps, current=self.stage,
+            filename=self.filename, profile_line=self.profile_line,
+            engine_line=self.engine_line, source_size=self.source_size,
+            pct=self.pct, elapsed=now - self.started, written=self.written,
+            speed_line=self.speed, eta=self.eta)
+        await _safe_edit(self.status, text, reply_markup=self.markup,
+                         parse_mode=enums.ParseMode.HTML)
+
+    async def enter(self, name: str) -> None:
+        """Switch to a step (marks the previous ones done)."""
+        if name not in self.steps:
+            return
+        idx = self.steps.index(name)
+        if idx != self.stage or self.pct is not None:
+            self.stage = idx
+            self.stage_started = time.monotonic()
+            self.pct, self.written, self.speed, self.eta = None, None, "", None
+        await self.render(force=True)
+
+    def cb(self, name: str):
+        """Progress callback for one step: cb(pct, info_or_text)."""
+        async def _cb(pct: float, info=None) -> None:
+            if name in self.steps and self.steps.index(name) != self.stage:
+                await self.enter(name)
+            self.pct = min(100.0, max(0.0, float(pct)))
+            if isinstance(info, dict):
+                self.written = info.get("size") or None
+                spd = (info.get("speed") or "").replace("x", "×").replace(".", ",")
+                try:
+                    ips = int(float(info.get("fps") or 0))
+                except ValueError:
+                    ips = 0
+                self.speed = (f"{spd} · {ips} ips" if spd not in ("", "N/A") and ips
+                              else "" if spd in ("", "N/A") else spd)
+            spent = time.monotonic() - self.stage_started
+            self.eta = (spent * (100 - self.pct) / self.pct
+                        if self.pct >= 3 and spent >= 2 else None)
+            await self.render()
+        return _cb
 
 
 # ── helpers ─────────────────────────────────────────────────────────────
@@ -220,8 +303,30 @@ async def _fc_compress_file(api_keys: str, local_path: str, dest_dir: str, *,
 async def process_cloud_compress(client, chat_id: int, user_id: int, status, *,
                                  url: str, media, size_key: str,
                                  profile: str) -> tuple[bool, str]:
-    """Run one FreeConvert compression. `status` is a message that is edited
-    with the progress and deleted at the end. Returns (ok, error_text)."""
+    """Run one cloud compression with a live panel and a ❌ Annuler button.
+    Returns (ok, error_text); error_text == "annulé" when the user cancelled."""
+    token = secrets.token_hex(4)
+    task = asyncio.ensure_future(_process_cloud_compress(
+        client, chat_id, user_id, status, url=url, media=media,
+        size_key=size_key, profile=profile, token=token))
+    _ACTIVE[token] = task
+    _OWNERS[token] = user_id
+    try:
+        return await task
+    except asyncio.CancelledError:
+        if token in _CANCELLED:          # cancelled with the button
+            return False, "annulé"
+        task.cancel()                     # the caller itself was cancelled
+        raise
+    finally:
+        _ACTIVE.pop(token, None)
+        _OWNERS.pop(token, None)
+        _CANCELLED.discard(token)
+
+
+async def _process_cloud_compress(client, chat_id: int, user_id: int, status, *,
+                                  url: str, media, size_key: str,
+                                  profile: str, token: str) -> tuple[bool, str]:
     fc_keys = _fc_keys()
     cc_keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
     if not fc_keys and not (url and cc_keys):
@@ -229,66 +334,80 @@ async def process_cloud_compress(client, chat_id: int, user_id: int, status, *,
         await _safe_edit(status, msg)
         return False, msg
 
-    last_edit = 0.0
-
-    async def progress(pct: float, text: str) -> None:
-        nonlocal last_edit
-        if time.time() - last_edit < 4:
-            return
-        last_edit = time.time()
-        await _safe_edit(status, f"☁️ {text}\n{pct:.0f}%")
+    wm = WatermarkSettings.from_env()
+    use_wm = wm.cloud_enabled
+    steps = ([] if url else ["Téléchargement"]) + ["Compression cloud", "Réception"]
+    if use_wm:
+        steps.append("Watermark")
+    steps.append("Envoi Telegram")
+    prof = fc.QUALITY_PROFILES[fc.normalize_quality_profile(profile)]
+    size_label = SIZE_LABELS.get(size_key, size_key)
+    provider_label = "FreeConvert" if fc_keys else "CloudConvert"
+    display_name = _source_name(url) if url else (getattr(media, "file_name", None) or "video.mp4")
+    panel = _CloudPanel(
+        status, token, steps=steps, size_label=size_label, filename=display_name,
+        profile_line=f"{size_label} · CRF {prof.crf}",
+        engine_line=f"{provider_label} · {prof.speed}",
+        source_size=getattr(media, "file_size", None) if media else None)
+    await panel.render(force=True)
 
     async def tg_progress(current: int, total: int) -> None:
         if total:
-            await progress(current / total * 100, "Téléchargement depuis Telegram")
+            await panel.cb("Téléchargement")(current / total * 100)
 
     base_dir = os.environ.get("DOWNLOAD_DIR") or tempfile.gettempdir()
     os.makedirs(base_dir, exist_ok=True)
     work = tempfile.mkdtemp(prefix="ccompress_", dir=base_dir)
     started = time.monotonic()
     resize = SIZES.get(size_key)
-    display_name = _source_name(url) if url else (getattr(media, "file_name", None) or "video.mp4")
     src_size = None
     try:
         provider = "freeconvert"
         if url:
+            await panel.enter("Compression cloud")
             path, provider = await compress_with_fallback(
                 fc_keys=fc_keys, cc_keys=cc_keys, video_url=url,
                 source_name=display_name, dest_dir=work, prefer="freeconvert",
                 quality_profile=profile, resize=resize,
-                process_cb=progress, download_cb=progress,
+                process_cb=panel.cb("Compression cloud"),
+                download_cb=panel.cb("Réception"),
             )
         else:
             fname = display_name if "." in display_name else display_name + ".mp4"
             fname = re.sub(r"[\\/:*?\"<>|]", "_", fname)
             display_name = fname
             src_path = os.path.join(work, fname)
-            await _safe_edit(status, "📥 Téléchargement depuis Telegram…")
+            await panel.enter("Téléchargement")
             await client.download_media(media, file_name=src_path, progress=tg_progress)
             src_size = os.path.getsize(src_path)
-            await _safe_edit(status, "⬆️ Envoi vers FreeConvert…")
+            panel.source_size = src_size
+            await panel.enter("Compression cloud")
             path = await _fc_compress_file(
                 fc_keys, src_path, work, profile=profile, resize=resize,
-                process_cb=progress, download_cb=progress,
+                process_cb=panel.cb("Compression cloud"),
+                download_cb=panel.cb("Réception"),
             )
             try:
                 os.remove(src_path)
             except OSError:
                 pass
 
-        wm = WatermarkSettings.from_env()
-        if wm.cloud_enabled:
-            await _safe_edit(status, "💧 Ajout du watermark…")
+        provider_label = "CloudConvert" if provider == "cloudconvert" else "FreeConvert"
+        panel.engine_line = f"{provider_label} · {prof.speed}"
+        if use_wm:
+            await panel.enter("Watermark")
             path = await apply_watermark(
                 path, wm, ffmpeg=os.environ.get("FFMPEG_PATH") or "ffmpeg",
-                ffprobe=os.environ.get("FFPROBE_PATH") or "ffprobe")
+                ffprobe=os.environ.get("FFPROBE_PATH") or "ffprobe",
+                progress_cb=panel.cb("Watermark"))
 
-        await _safe_edit(status, f"📤 Envoi sur Telegram… (via {provider})")
+        await panel.enter("Envoi Telegram")
         out_size = os.path.getsize(path)
-        plan = f"FreeConvert · {'Original' if size_key == 'orig' else size_key + 'p'} · {profile}"
+        plan = f"{provider_label} · {'Original' if size_key == 'orig' else size_key + 'p'} · {profile}"
         try:
             await _send_like_bot(client, chat_id, user_id, path, work,
-                                 display_name, plan, started, progress)
+                                 display_name, plan, started,
+                                 panel.cb("Envoi Telegram"))
         except Exception as exc:  # noqa: BLE001 — plain delivery as a fallback
             log.warning("bot-style delivery failed (%s), plain send", exc)
             duration, width, height, thumb = await _video_meta(path, work)
@@ -325,6 +444,25 @@ async def _safe_edit(msg, text: str, **kw) -> None:
         await msg.edit_text(text, **kw)
     except Exception:  # noqa: BLE001 — FloodWait / message not modified
         pass
+
+
+# ── ❌ Annuler button ───────────────────────────────────────────────────
+@Client.on_callback_query(filters.regex(r"^ccx:([0-9a-f]{8})$"), group=-1)
+async def ccx_cancel(client: Client, cb: CallbackQuery) -> None:
+    token = cb.matches[0].group(1)
+    uid = cb.from_user.id if cb.from_user else 0
+    task = _ACTIVE.get(token)
+    if task is None or task.done():
+        await cb.answer("Déjà terminé.")
+    elif uid != _OWNERS.get(token) and str(uid) != os.environ.get("OWNER_ID", ""):
+        await cb.answer("Cette compression n'est pas la tienne.", show_alert=True)
+    else:
+        _CANCELLED.add(token)
+        task.cancel()
+        await cb.answer("Annulation…")
+        await _safe_edit(cb.message, "❌ <b>Compression annulée.</b>",
+                         parse_mode=enums.ParseMode.HTML)
+    raise StopPropagation
 
 
 # ── /ccompress command ──────────────────────────────────────────────────
@@ -415,6 +553,8 @@ async def handle_fc_compress_action(rt, cb: CallbackQuery, job, action: str) -> 
             from bot.jobs.states import JobStatus
             if ok:
                 await rt.repo.transition(job.id, JobStatus.COMPLETED)
+            elif err == "annulé":
+                await rt.repo.transition(job.id, JobStatus.CANCELLED)
             else:
                 await rt.repo.transition(job.id, JobStatus.FAILED, error=err[:200])
         except Exception as exc:  # noqa: BLE001
