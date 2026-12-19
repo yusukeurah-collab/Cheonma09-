@@ -359,7 +359,7 @@ def _collect_env() -> dict[str, str]:
                 "FALLBACK_FONT", "PROGRESS_UPDATE_INTERVAL",
                 "WATERMARK_IMAGE", "WATERMARK_SIZE", "WATERMARK_LOGO_WIDTH",
                 "WATERMARK_FONT", "WATERMARK_PRESET", "WATERMARK_CRF",
-                "WATERMARK_CLOUD", "WATERMARK_GPU"):
+                "WATERMARK_CLOUD", "WATERMARK_GPU", "MAGNET_TRACKERS"):
         val = _secret(opt)
         if val:
             env[opt] = val

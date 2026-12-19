@@ -75,8 +75,10 @@ class _CloudPanel:
 
     def __init__(self, status, token: str, *, steps: list[str], size_label: str,
                  filename: str, profile_line: str, engine_line: str,
-                 source_size: int | None = None) -> None:
+                 source_size: int | None = None,
+                 title: str = "COMPRESSION") -> None:
         self.status = status
+        self.title = title
         self.steps = steps
         self.size_label = size_label
         self.filename = filename
@@ -100,7 +102,7 @@ class _CloudPanel:
             return
         self._last = now
         text = cloud_panel(
-            size_label=self.size_label, steps=self.steps, current=self.stage,
+            title=self.title, size_label=self.size_label, steps=self.steps, current=self.stage,
             filename=self.filename, profile_line=self.profile_line,
             engine_line=self.engine_line, source_size=self.source_size,
             pct=self.pct, elapsed=now - self.started, written=self.written,
@@ -256,8 +258,17 @@ async def _send_like_bot(client, chat_id: int, user_id: int, path: str, work: st
 
 async def _fc_compress_file(api_keys: str, local_path: str, dest_dir: str, *,
                             profile: str, resize, process_cb, download_cb) -> str:
-    """Upload a local file to FreeConvert, compress it, download the result."""
-    api_key = await fc.pick_working_key(fc.parse_api_keys(api_keys))
+    """Upload a local file to FreeConvert, compress it, download the result.
+    Each configured key is tried in turn if one is out of credit (402)."""
+    return await fc.with_key_rotation(
+        api_keys,
+        lambda key: _fc_compress_file_one(
+            key, local_path, dest_dir, profile=profile, resize=resize,
+            process_cb=process_cb, download_cb=download_cb))
+
+
+async def _fc_compress_file_one(api_key: str, local_path: str, dest_dir: str, *,
+                                profile: str, resize, process_cb, download_cb) -> str:
     cfg = fc.QUALITY_PROFILES[fc.normalize_quality_profile(profile)]
     name = os.path.basename(local_path)
     input_format = os.path.splitext(name)[1].lstrip(".").lower() or "mp4"

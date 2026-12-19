@@ -103,6 +103,46 @@ async def pick_working_key(api_keys: list[str]) -> str:
     raise RuntimeError("Aucune clé FreeConvert valide/disponible.")
 
 
+class FCHttpError(RuntimeError):
+    """Job creation refused by FreeConvert (carries the HTTP status)."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# Key problems: bad/revoked key, out of credits (402), forbidden, rate-limited.
+KEY_REFUSED_STATUSES = (401, 402, 403, 429)
+
+
+async def with_key_rotation(api_keys: str, run):
+    """Call `await run(api_key)` with each key in turn until one is accepted.
+
+    Moves on to the next key only when FreeConvert refuses to CREATE the job
+    because of the key itself (401/402/403/429); nothing has been processed
+    at that point, so retrying is safe. Any other error is raised at once.
+    """
+    keys = parse_api_keys(api_keys)
+    if not keys:
+        raise RuntimeError("FreeConvert API key is missing.")
+    last: FCHttpError | None = None
+    for i, key in enumerate(keys, 1):
+        try:
+            return await run(key)
+        except FCHttpError as exc:
+            if exc.status not in KEY_REFUSED_STATUSES:
+                raise
+            last = exc
+            log.warning("FreeConvert key %d/%d refused (HTTP %s) — %s",
+                        i, len(keys), exc.status,
+                        "trying the next one" if i < len(keys) else "no key left")
+    if len(keys) > 1:
+        raise RuntimeError(
+            f"Toutes les clés FreeConvert sont refusées ou sans crédit "
+            f"({last.status}). Ajoute une clé ou attends la remise à zéro du quota.")
+    raise last
+
+
 async def _post_job(api_key: str, payload: dict) -> dict:
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -112,7 +152,13 @@ async def _post_job(api_key: str, payload: dict) -> dict:
         async with sess.post(f"{FC_API}/process/jobs", json=payload, headers=headers) as resp:
             data = await resp.json()
             if resp.status not in (200, 201):
-                raise RuntimeError(data.get("message") or f"FreeConvert job creation failed ({resp.status})")
+                if resp.status == 402:
+                    raise FCHttpError(
+                        "Crédits FreeConvert épuisés (402) — ajoute une autre clé "
+                        "dans FC_COMPRESSE ou attends la remise à zéro du quota.", 402)
+                raise FCHttpError(
+                    data.get("message") or f"FreeConvert job creation failed ({resp.status})",
+                    resp.status)
     return data
 
 
@@ -872,8 +918,18 @@ def _create_convert_payload(
     }
 
 
-async def convert_remote_url(
-    api_keys: str,
+async def convert_remote_url(api_keys: str, video_url: str, source_name: str,
+                             dest_dir: str, **kwargs) -> str:
+    """Compression via URL import, trying each FreeConvert key in turn
+    (see `with_key_rotation`)."""
+    return await with_key_rotation(
+        api_keys,
+        lambda key: _convert_remote_url_one(key, video_url, source_name,
+                                            dest_dir, **kwargs))
+
+
+async def _convert_remote_url_one(
+    api_key: str,
     video_url: str,
     source_name: str,
     dest_dir: str,
@@ -896,8 +952,6 @@ async def convert_remote_url(
     codec : optionnel — "h264" | "hevc" | "av1". None = codec choisi dans
     Settings → Encode.
     """
-    keys = parse_api_keys(api_keys)
-    api_key = await pick_working_key(keys)
     cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
 
     clean_source_name = unquote(source_name)

@@ -252,3 +252,121 @@ async def apply_watermark(path: str | Path, settings: WatermarkSettings, *,
                 os.remove(tmp)
         except OSError:
             pass
+
+
+# ── One-pass "simple MP4" conversion (watermark in the same encode) ──────
+_MP4_AUDIO_COPY = ("aac", "mp3", "ac3", "eac3")
+
+
+async def _probe_streams(path: str, ffprobe: str) -> dict:
+    proc = await asyncio.create_subprocess_exec(
+        ffprobe, "-v", "error", "-show_entries",
+        "stream=codec_type,codec_name,pix_fmt,width,height:format=duration",
+        "-of", "json", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    out, _ = await proc.communicate()
+    return json.loads(out or b"{}")
+
+
+async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
+                     max_height: int | None = None, ffmpeg: str = "ffmpeg",
+                     ffprobe: str = "ffprobe", progress_cb=None) -> None:
+    """Convert any video to a plain MP4 (H.264 + AAC) and burn the watermark
+    in the SAME encode. Raises RuntimeError on failure (unlike apply_watermark).
+
+    - first video stream + first audio stream only, no subtitles/chapters;
+    - audio is copied when already MP4-compatible, otherwise AAC 192k;
+    - video is stream-copied when nothing needs to change (H.264 8-bit, no
+      watermark, no resize), which makes the conversion almost instant;
+    - `max_height` only ever shrinks the picture.
+    """
+    data = await _probe_streams(src, ffprobe)
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not video or not video.get("width"):
+        raise RuntimeError("Aucun flux vidéo dans ce fichier.")
+    try:
+        duration = float((data.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        duration = 0.0
+    width, height = int(video["width"]), int(video["height"])
+
+    shrink = bool(max_height) and height > int(max_height)
+    out_w, out_h = width, height
+    if shrink:
+        out_h = int(max_height)
+        out_w = max(2, round(width * out_h / height / 2) * 2)
+
+    wm_on = settings.enabled
+    copy_video = (not wm_on and not shrink and video.get("codec_name") == "h264"
+                  and (video.get("pix_fmt") or "yuv420p") in ("yuv420p", "yuvj420p"))
+    plan = EncodePlan(
+        video_codec="libx264", pix_fmt="yuv420p",
+        width=out_w if shrink else None, height=out_h if shrink else None,
+        wm_text=settings.text, wm_image=settings.image,
+        wm_position=settings.position, wm_opacity=settings.opacity,
+        wm_text_size_pct=settings.text_size,
+        wm_logo_width_pct=settings.logo_width, wm_font=settings.font,
+        wm_out_width=out_w, wm_out_height=out_h)
+
+    maps = ["-map", "0:v:0"] + (["-map", "0:a:0"] if audio else [])
+    acodec = (audio or {}).get("codec_name") or ""
+    audio_args = ([] if not audio else
+                  ["-c:a", "copy"] if acodec in _MP4_AUDIO_COPY else
+                  ["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+    common = ["-sn", "-dn", "-map_chapters", "-1", "-map_metadata", "-1"]
+
+    if copy_video:
+        attempts = [["-c:v", "copy"]]
+        vf_args: list[str] = []
+    else:
+        preset, crf = _speed_from_env()
+        x264 = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                "-threads", "0", "-pix_fmt", "yuv420p"]
+        nvenc = ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf + 1),
+                 "-b:v", "0", "-pix_fmt", "yuv420p"]
+        attempts = ([nvenc] if _use_gpu() else []) + [x264]
+        vf_args = ["-vf", build_video_filter(plan)]
+
+    tmp = dst + ".part.mp4"
+    err = b""
+    try:
+        for video_args in attempts:
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats",
+                   "-progress", "pipe:1", "-y", "-i", src, *maps, *common,
+                   *vf_args, *video_args, *audio_args,
+                   "-movflags", "+faststart", tmp]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+            prog = asyncio.ensure_future(
+                _read_progress(proc.stdout, duration, progress_cb))
+            errt = asyncio.ensure_future(proc.stderr.read())
+            try:
+                await proc.wait()
+            except asyncio.CancelledError:        # ❌ Annuler
+                proc.kill()
+                raise
+            finally:
+                for t in (prog, errt):
+                    if not t.done():
+                        try:
+                            await asyncio.wait_for(asyncio.shield(t), 5)
+                        except Exception:  # noqa: BLE001
+                            t.cancel()
+            err = errt.result() if errt.done() and not errt.cancelled() else b""
+            if (proc.returncode == 0 and os.path.isfile(tmp)
+                    and os.path.getsize(tmp) > 0):
+                os.replace(tmp, dst)
+                return
+            log.info("mp4 encode attempt with %s failed, trying next",
+                     video_args[1])
+        raise RuntimeError("Conversion MP4 échouée : "
+                           + (err or b"").decode(errors="replace")[-300:])
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass

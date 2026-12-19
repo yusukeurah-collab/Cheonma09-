@@ -353,7 +353,7 @@ def step_line(steps: list[str], current: int) -> str:
     return " ▸ ".join(parts) + f" · · <i>{escape(label)}</i>"
 
 
-def cloud_panel(*, size_label: str, steps: list[str], current: int,
+def cloud_panel(*, title: str = "COMPRESSION", size_label: str, steps: list[str], current: int,
                 filename: str, profile_line: str, engine_line: str,
                 source_size: int | None, pct: float | None,
                 elapsed: float, written: int | None = None,
@@ -365,7 +365,7 @@ def cloud_panel(*, size_label: str, steps: list[str], current: int,
     measurable progress yet (empty bar, no percentage, no ETA).
     """
     lines = [
-        f"⚡ <b>COMPRESSION · {escape(size_label)}</b>",
+        f"⚡ <b>{escape(title)} · {escape(size_label)}</b>",
         "",
         step_line(steps, current),
         "",
