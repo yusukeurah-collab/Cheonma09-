@@ -1,0 +1,384 @@
+diff --git a/bot/jobs/fc_pipeline.py b/bot/jobs/fc_pipeline.py
+index 1f3ff68..ad1763a 100644
+--- a/bot/jobs/fc_pipeline.py
++++ b/bot/jobs/fc_pipeline.py
+@@ -25,6 +25,7 @@ from bot.jobs.models import InputType, Job
+ from bot.jobs.states import JobStatus
+ from bot.runtime import Runtime
+ from bot.services import freeconvert
++from bot.services.audio_pick import keep_only_audio, should_filter
+ from bot.services.codec_profiles import RESIZE_CHOICES
+ from bot.services.dump import send_to_dumps
+ from bot.services.extraction import extract_text_subtitle
+@@ -193,6 +194,76 @@ async def _resolve_subtitle(rt: Runtime, job: Job, video_url: str,
+     return str(prepared.path), media
+ 
+ 
++async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
++                               media: MediaInfo | None, work: Path,
++                               token: CancelToken, reporter: ProgressReporter,
++                               style: str) -> tuple[str, MediaInfo | None]:
++    """Several voices in the source and one of them French → a local copy with
++    ONLY the French audio (stream copy, no re-encode) that FreeConvert will
++    import by upload instead of by URL. Returns (path, media); path is ""
++    when nothing has to be done or when anything goes wrong — the job then
++    carries on with the plain URL import, exactly as before.
++    """
++    from bot.services.download import DownloadError, download_url
++
++    cfg = rt.config
++    if media is None:
++        try:
++            media = await probe_media(video_url, ffprobe=cfg.ffprobe_path,
++                                      timeout=60)
++        except ProbeError as exc:
++            log.info("Job %s: audio probe failed (%s) — plain URL import",
++                     job.id, exc)
++            return "", None
++    fr = should_filter(media.audio)
++    if fr is None:
++        return "", media
++    if free_disk_bytes(cfg.work_dir) < (media.size or 0) * 2.5 + 1024**3:
++        log.warning("Job %s: not enough disk to isolate the French audio", job.id)
++        return "", media
++
++    suffix = Path(job.input_name).suffix.lower() or ".mkv"
++    src = work / "input" / f"src{suffix}"
++    out = work / "input" / f"fr{suffix}"
++    src.parent.mkdir(parents=True, exist_ok=True)
++    started = time.monotonic()
++    stages = panels.pipeline_stages("download", with_subtitles=True)
++
++    async def _progress(done: int, total: int) -> None:
++        elapsed = time.monotonic() - started
++        await reporter.update(
++            panels.transfer_panel(
++                title="Voix française", icon="🇫🇷", filename=job.input_name,
++                done=done, total=total,
++                speed=done / elapsed if elapsed > 1 else 0.0, elapsed=elapsed,
++                source="Source 🔗", stages=stages, style=style),
++            reply_markup=keyboards.cancel_only(job.id),
++        )
++
++    try:
++        await download_url(video_url, src, max_bytes=cfg.max_input_size,
++                           progress_cb=_progress, cancel_token=token)
++        token.raise_if_cancelled()
++        await reporter.update(
++            "🇫🇷 <b>VOIX FRANÇAISE</b>\n" + panels.SEP + "\n"
++            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
++            "Conservation de la piste audio française uniquement…",
++            reply_markup=keyboards.cancel_only(job.id), force=True)
++        ok = await keep_only_audio(src, out, fr, ffmpeg=cfg.ffmpeg_path,
++                                   keep_subs=False)
++    except (DownloadError, OSError) as exc:
++        log.warning("Job %s: French-audio preparation failed (%s) — "
++                    "plain URL import", job.id, exc)
++        ok = False
++    finally:
++        src.unlink(missing_ok=True)
++    if not ok:
++        out.unlink(missing_ok=True)
++        return "", media
++    log.info("Job %s: French audio isolated (track %d) → %s", job.id, fr, out.name)
++    return str(out), media
++
++
+ async def _ask_for_subtitle(rt: Runtime, job: Job, reporter: ProgressReporter,
+                             reason: str) -> None:
+     """No usable subtitle: pause the job and wait for a subtitle file."""
+@@ -282,6 +353,19 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+         return
+     token.raise_if_cancelled()
+ 
++    # Several voices → send FreeConvert a copy that has only the French one.
++    fr_local, media = await _french_audio_source(
++        rt, job, video_url, media, work, token, reporter, style)
++    if fr_local:
++        await reporter.update(
++            "☁️ <b>FREECONVERT</b>\n" + panels.SEP + "\n"
++            f"📄 <code>{panels.short_name(job.input_name)}</code>\n"
++            f"🎯 <i>{settings_line}</i>\n\n"
++            "📤 Envoi de la version voix française…",
++            reply_markup=keyboards.cancel_only(job.id), force=True)
++    fc_video_url = "" if fr_local else video_url
++    token.raise_if_cancelled()
++
+     # Source size: from the probe we just made, else the link-intake probe.
+     src_w = src_h = 0
+     if media and media.main_video:
+@@ -446,11 +530,12 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+ 
+         produced = await _cancellable(
+             freeconvert.hardsub_remote_url_multi(
+-                cfg.fc_keys_csv, video_url, job.input_name, sub_path,
++                cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
+                 str(out_dir),
+                 qualities={k: sizes[r] for k, r in keyed.items()},
+                 quality_profile="balanced", style_key=style_key,
+-                codec="h264", process_cb=_on_process,
++                codec="h264", local_video_path=fr_local,
++                process_cb=_on_process,
+                 download_cb=_on_download, failures=fc_failures,
+                 url_cb=((lambda k, u: _send_link(
+                     _res_label(keyed[k]), u)) if send_link else None),
+@@ -467,10 +552,11 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+         res = resolutions[0]
+         output = await _cancellable(
+             freeconvert.hardsub_remote_url(
+-                cfg.fc_keys_csv, video_url, job.input_name, sub_path,
++                cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
+                 str(out_dir),
+                 quality_profile="balanced", resize=sizes[res],
+                 style_key=style_key, codec="h264",
++                local_video_path=fr_local,
+                 process_cb=_on_process, download_cb=_on_download,
+                 url_cb=((lambda u: _send_link("", u)) if send_link else None),
+             ),
+diff --git a/bot/services/audio_pick.py b/bot/services/audio_pick.py
+index cf889cc..72c45f2 100644
+--- a/bot/services/audio_pick.py
++++ b/bot/services/audio_pick.py
+@@ -58,7 +58,7 @@ def should_filter(audio: Sequence) -> int | None:
+ 
+ 
+ async def keep_only_audio(src: str | Path, dst: str | Path, audio_index: int, *,
+-                          ffmpeg: str = "ffmpeg") -> bool:
++                          ffmpeg: str = "ffmpeg", keep_subs: bool = True) -> bool:
+     """Stream-copy `src` to `dst` keeping the video, ONE audio track and (for
+     Matroska) the subtitles/fonts. Returns True on success; on any failure the
+     partial output is removed and False is returned (caller keeps the original).
+@@ -66,7 +66,7 @@ async def keep_only_audio(src: str | Path, dst: str | Path, audio_index: int, *,
+     src, dst = str(src), str(dst)
+     is_mkv = Path(dst).suffix.lower() in (".mkv", ".mka", ".webm")
+     maps = ["-map", "0:v?", "-map", f"0:a:{audio_index}"]
+-    if is_mkv:
++    if is_mkv and keep_subs:
+         maps += ["-map", "0:s?", "-map", "0:t?"]
+     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", src, *maps, "-c", "copy", "-map_chapters", "0"]
+diff --git a/bot/services/freeconvert.py b/bot/services/freeconvert.py
+index 69d4d74..9efe36c 100644
+--- a/bot/services/freeconvert.py
++++ b/bot/services/freeconvert.py
+@@ -483,6 +483,40 @@ def _encode_subtitle_b64(subtitle_path: str) -> str:
+         return base64.b64encode(fh.read()).decode("ascii")
+ 
+ 
++def _source_task(video_url: str) -> dict:
++    """import/url for a remote video, import/upload for a local one
++    (video_url empty → the file is uploaded right after the job is created)."""
++    if video_url:
++        return {"operation": "import/url", "url": video_url}
++    return {"operation": "import/upload"}
++
++
++async def _post_job_with_source(api_key: str, payload: dict,
++                                local_video_path: str = "") -> dict:
++    """Create the job; when the video is a local file (import/upload), wait
++    for the upload form and send the file. The job is deleted on any failure."""
++    job = await _post_job(api_key, payload)
++    if not local_video_path:
++        return job
++    job_id = job.get("id", "?")
++    try:
++        form = None
++        for _ in range(30):
++            task = _find_task(job, "import-video")
++            form = ((task or {}).get("result") or {}).get("form")
++            if form:
++                break
++            await asyncio.sleep(2)
++            job = await _job_status(api_key, job_id)
++        if not form:
++            raise RuntimeError("FreeConvert n'a pas renvoyé de formulaire d'upload.")
++        await _upload_file(form["url"], form.get("parameters") or {}, local_video_path)
++    except BaseException:
++        await _delete_job(api_key, job_id)
++        raise
++    return job
++
++
+ def _create_hardsub_payload(
+     *,
+     video_url: str,
+@@ -512,10 +546,7 @@ def _create_hardsub_payload(
+ 
+     return {
+         "tasks": {
+-            "import-video": {
+-                "operation": "import/url",
+-                "url": video_url,
+-            },
++            "import-video": _source_task(video_url),
+             "hardsub": {
+                 "operation": "convert",
+                 "input": "import-video",
+@@ -543,6 +574,7 @@ async def hardsub_remote_url(
+     resize: Optional[tuple[int, int]] = None,
+     style_key: str = DEFAULT_STYLE_KEY,
+     codec: Optional[str] = None,
++    local_video_path: str = "",
+     process_cb: ProgressCB = None,
+     download_cb: ProgressCB = None,
+     url_cb: Optional[Callable[[str], Awaitable[None]]] = None,
+@@ -606,7 +638,7 @@ async def hardsub_remote_url(
+     )
+     merge_fc_video_options(payload["tasks"]["hardsub"]["options"], fc_codec_opts, audio_kbps)
+ 
+-    job = await _post_job(api_key, payload)
++    job = await _post_job_with_source(api_key, payload, local_video_path)
+     job_id = job.get("id", "?")
+     job = await _wait_for_job(api_key, job_id, process_cb)
+     url = _export_url(job)
+@@ -637,7 +669,7 @@ def _create_hardsub_multi_payload(
+     de `qualities` — le sous-titre (déjà stylé) et la vidéo ne sont envoyés
+     qu'une fois, quel que soit le nombre de sorties demandées."""
+     tasks: dict = {
+-        "import-video": {"operation": "import/url", "url": video_url},
++        "import-video": _source_task(video_url),
+     }
+     for quality, resize in qualities.items():
+         options = {
+@@ -697,6 +729,7 @@ async def hardsub_remote_url_multi(
+     quality_profile: str = "balanced",
+     style_key: str = DEFAULT_STYLE_KEY,
+     codec: Optional[str] = None,
++    local_video_path: str = "",
+     process_cb: ProgressCB = None,
+     download_cb: ProgressCB = None,
+     failures: Optional[dict[str, str]] = None,
+@@ -761,7 +794,7 @@ async def hardsub_remote_url_multi(
+         if task_name.startswith("convert_"):
+             merge_fc_video_options(task["options"], fc_codec_opts, audio_kbps)
+ 
+-    job = await _post_job(api_key, payload)
++    job = await _post_job_with_source(api_key, payload, local_video_path)
+     job_id = job.get("id", "?")
+     quality_names = list(qualities)
+ 
+@@ -848,6 +881,7 @@ async def hardsub_remote_url_multi(
+                 api_keys, video_url, source_name, subtitle_path, dest_dir,
+                 quality_profile=quality_profile, resize=qualities[quality],
+                 style_key=style_key, codec=codec,
++                local_video_path=local_video_path,
+                 process_cb=process_cb, download_cb=_cb_for(quality),
+                 url_cb=(None if url_cb is None else
+                         (lambda u, _q=quality: url_cb(_q, u))),
+diff --git a/tests/test_audio_pick.py b/tests/test_audio_pick.py
+index d1ee0eb..8b4d812 100644
+--- a/tests/test_audio_pick.py
++++ b/tests/test_audio_pick.py
+@@ -124,3 +124,112 @@ def test_keep_only_audio_real_remux(tmp_path):
+          "-show_entries", "stream_tags=language", "-of", "csv=p=0", dst],
+         capture_output=True, text=True, check=True).stdout.split()
+     assert out == ["fre"]
++
++
++# ── FreeConvert: French-only copy is imported by upload ─────────────────
++def test_fc_hardsub_payloads_use_upload_when_local():
++    from bot.services import freeconvert as fc
++    single = fc._create_hardsub_payload(
++        video_url="", input_format="mkv", output_format="mp4",
++        output_filename="o.mp4", subtitle_b64="QQ==", crf=23, speed="fast")
++    assert single["tasks"]["import-video"] == {"operation": "import/upload"}
++    multi = fc._create_hardsub_multi_payload(
++        video_url="", input_format="mkv", output_format="mp4",
++        qualities={"720p": (1280, 720)}, output_filenames={"720p": "o.mp4"},
++        subtitle_b64="QQ==", crf=23, speed="fast")
++    assert multi["tasks"]["import-video"] == {"operation": "import/upload"}
++
++
++def test_fc_hardsub_payload_keeps_url_import():
++    from bot.services import freeconvert as fc
++    p = fc._create_hardsub_payload(
++        video_url="https://x/v.mkv", input_format="mkv", output_format="mp4",
++        output_filename="o.mp4", subtitle_b64="QQ==", crf=23, speed="fast")
++    assert p["tasks"]["import-video"] == {
++        "operation": "import/url", "url": "https://x/v.mkv"}
++
++
++def test_post_job_with_source_uploads_file(monkeypatch, tmp_path):
++    from bot.services import freeconvert as fc
++    sent = {}
++
++    async def fake_post(key, payload):
++        return {"id": "J1", "tasks": []}
++
++    async def fake_status(key, job_id):
++        return {"id": job_id, "tasks": [{"name": "import-video", "result": {
++            "form": {"url": "https://up", "parameters": {"a": "b"}}}}]}
++
++    async def fake_upload(url, params, path):
++        sent.update(url=url, params=params, path=path)
++
++    async def no_sleep(_):
++        return None
++
++    monkeypatch.setattr(fc, "_post_job", fake_post)
++    monkeypatch.setattr(fc, "_job_status", fake_status)
++    monkeypatch.setattr(fc, "_upload_file", fake_upload)
++    monkeypatch.setattr(fc.asyncio, "sleep", no_sleep)
++    f = tmp_path / "fr.mkv"
++    f.write_bytes(b"x")
++    asyncio.run(fc._post_job_with_source("k", {}, str(f)))
++    assert sent == {"url": "https://up", "params": {"a": "b"}, "path": str(f)}
++    # no local file → plain job creation, nothing uploaded
++    sent.clear()
++    asyncio.run(fc._post_job_with_source("k", {}, ""))
++    assert sent == {}
++
++
++@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg missing")
++def test_fc_pipeline_isolates_french_audio(monkeypatch, tmp_path):
++    from types import SimpleNamespace
++    from bot.jobs import fc_pipeline
++
++    src_mkv = str(tmp_path / "remote.mkv")
++    subprocess.run(
++        ["ffmpeg", "-v", "error", "-y",
++         "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10",
++         "-f", "lavfi", "-i", "sine=d=1:f=440",
++         "-f", "lavfi", "-i", "sine=d=1:f=880",
++         "-map", "0:v", "-map", "1:a", "-map", "2:a",
++         "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=fre",
++         "-c:v", "libx264", "-c:a", "aac", src_mkv], check=True)
++
++    async def fake_download(url, dest, **kw):
++        shutil.copy(src_mkv, dest)
++
++    class Reporter:
++        async def update(self, *a, **k):
++            pass
++
++    class Tok:
++        cancelled = False
++
++        def raise_if_cancelled(self):
++            pass
++
++    import bot.services.download as dl
++    monkeypatch.setattr(dl, "download_url", fake_download)
++    media = _multi_media(aud("jpn", i=1), aud("fre", i=2))
++    media.size = 1000
++    cfg = SimpleNamespace(work_dir=tmp_path, ffmpeg_path="ffmpeg",
++                          ffprobe_path="ffprobe", max_input_size=10**9)
++    rt = SimpleNamespace(config=cfg)
++    job = SimpleNamespace(id="j1", input_name="Show.S01E01.mkv")
++    work = tmp_path / "w"
++    work.mkdir()
++    path, got = asyncio.run(fc_pipeline._french_audio_source(
++        rt, job, "https://x/v.mkv", media, work, Tok(), Reporter(), "A"))
++    assert got is media and path.endswith("fr.mkv") and os.path.getsize(path) > 0
++    langs = subprocess.run(
++        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
++         "stream_tags=language", "-of", "csv=p=0", path],
++        capture_output=True, text=True, check=True).stdout.split()
++    assert langs == ["fre"]
++    assert not (work / "input" / "src.mkv").exists()   # temp source removed
++
++    # single voice → nothing to do, plain URL import
++    single = make_media()
++    path2, _ = asyncio.run(fc_pipeline._french_audio_source(
++        rt, job, "https://x/v.mkv", single, work, Tok(), Reporter(), "A"))
++    assert path2 == ""
