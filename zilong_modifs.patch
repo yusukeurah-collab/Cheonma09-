@@ -1,0 +1,1122 @@
+diff --git a/bot/handlers/cloud_watermark.py b/bot/handlers/cloud_watermark.py
+new file mode 100644
+index 0000000..f265405
+--- /dev/null
++++ b/bot/handlers/cloud_watermark.py
+@@ -0,0 +1,217 @@
++"""/cloud_watermark — watermark a video IN THE CLOUD (CloudConvert), fast.
++
++Send (or reply to) a video, or give a direct link:
++    /cloud_watermark                      → uses WATERMARK_TEXT / WATERMARK_IMAGE
++    /cloud_watermark br                   → same, bottom-right
++    /cloud_watermark br @MonCanal         → custom text (and position)
++    /cloud_watermark https://site/v.mp4   → from a direct link (nothing is
++                                            downloaded here: CloudConvert
++                                            fetches it itself)
++
++The Colab CPU does no encoding. If CloudConvert is not configured or fails, the
++bot falls back on the fast local pass (GPU when available), so the command
++always delivers a watermarked file.
++"""
++from __future__ import annotations
++
++import asyncio
++import logging
++import os
++import secrets
++import shutil
++import tempfile
++import time
++
++from pyrogram import Client, enums, filters
++from pyrogram.types import Message
++
++from bot.handlers.cloud_compress import (
++    _ACTIVE, _CANCELLED, _OWNERS, _CloudPanel, _allowed, _find_media,
++    _safe_edit, _send_like_bot, _source_name)
++from bot.handlers.watermark_cmd import POSITION_LABELS, build_settings, parse_args
++from bot.services.cloudconvert import watermark_cloud
++from bot.services.watermark import (
++    WatermarkSettings, _probe, encode_mp4, encode_slot)
++from bot.ui.panels import _fr_size
++from bot.utils.validation import ValidationError, validate_download_url
++
++log = logging.getLogger(__name__)
++
++STEP_WM = "Watermark"
++STEP_RX = "Réception"
++STEP_TG = "Envoi Telegram"
++STEP_DL = "Téléchargement"
++
++USAGE = (
++    "☁️ <b>Watermark cloud</b> (rapide, sans encoder sur Colab)\n\n"
++    "Envoie une vidéo avec la légende <code>/cloud_watermark</code>, ou réponds "
++    "à une vidéo avec <code>/cloud_watermark</code>.\n\n"
++    "<code>/cloud_watermark</code> — utilise ton réglage (WATERMARK_TEXT)\n"
++    "<code>/cloud_watermark br</code> — en bas à droite (tr tl br bl c)\n"
++    "<code>/cloud_watermark br @MonCanal</code> — texte et position\n"
++    "<code>/cloud_watermark https://…/video.mp4</code> — depuis un lien direct"
++)
++
++
++def font_size_for(height: int, text_size_pct: float) -> int:
++    """CloudConvert wants a font size in pixels; the local setting is a % of
++    the video height (same meaning as WATERMARK_SIZE)."""
++    if height <= 0:
++        return 36
++    return max(12, round(height * text_size_pct / 100))
++
++
++@Client.on_message(filters.command("cloud_watermark") & filters.private)
++async def cloud_watermark_cmd(client: Client, message: Message) -> None:
++    user_id = message.from_user.id if message.from_user else 0
++    if not _allowed(user_id):
++        await message.reply_text("⛔ Accès refusé.")
++        return
++    args = (message.text or message.caption or "").split()[1:]
++    url, position, text = parse_args(args)
++    media = None if url else _find_media(message)
++    if not url and not media:
++        await message.reply_text(USAGE, parse_mode=enums.ParseMode.HTML)
++        return
++    if url:
++        try:
++            url = validate_download_url(url) or url
++        except ValidationError as exc:
++            await message.reply_text(f"⚠️ {exc}")
++            return
++    wm = build_settings(position, text)
++    if not wm.enabled:
++        await message.reply_text(
++            "⚠️ Aucun watermark configuré. Mets WATERMARK_TEXT dans le launcher "
++            "ou écris-le dans la commande : "
++            "<code>/cloud_watermark @MonCanal</code>",
++            parse_mode=enums.ParseMode.HTML)
++        return
++    status = await message.reply_text("☁️ Préparation…")
++    await run_cloud_watermark_job(client, message.chat.id, user_id, status,
++                                  url=url, media=media, wm=wm)
++
++
++async def run_cloud_watermark_job(client, chat_id: int, user_id: int, status, *,
++                                  url: str, media, wm: WatermarkSettings) -> None:
++    token = secrets.token_hex(4)
++    task = asyncio.ensure_future(_process(
++        client, chat_id, user_id, status, url=url, media=media, wm=wm,
++        token=token))
++    _ACTIVE[token] = task
++    _OWNERS[token] = user_id
++    try:
++        await task
++    except asyncio.CancelledError:
++        if token in _CANCELLED:
++            return
++        task.cancel()
++        raise
++    finally:
++        _ACTIVE.pop(token, None)
++        _OWNERS.pop(token, None)
++        _CANCELLED.discard(token)
++
++
++async def _process(client, chat_id: int, user_id: int, status, *, url: str,
++                   media, wm: WatermarkSettings, token: str) -> None:
++    from bot.services import freeconvert as fc   # only its generic downloader
++
++    cc_keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
++    ffmpeg = os.environ.get("FFMPEG_PATH") or "ffmpeg"
++    ffprobe = os.environ.get("FFPROBE_PATH") or "ffprobe"
++    started = time.monotonic()
++    base = os.environ.get("DOWNLOAD_DIR") or tempfile.gettempdir()
++    os.makedirs(base, exist_ok=True)
++    work = tempfile.mkdtemp(prefix="cwmk_", dir=base)
++
++    name = os.path.basename(_source_name(url) if url else
++                            (getattr(media, "file_name", None) or "video.mp4"))
++    what = f"« {wm.text} »" if wm.text else "logo"
++    steps = ([] if url else [STEP_DL]) + [STEP_WM, STEP_RX, STEP_TG]
++    panel = _CloudPanel(
++        status, token, steps=steps, size_label=POSITION_LABELS.get(wm.position, wm.position),
++        title="WATERMARK CLOUD", filename=name,
++        profile_line=f"{what} · opacité {round(wm.opacity * 100)} %",
++        engine_line="CloudConvert" if cc_keys else "FFmpeg (CloudConvert non configuré)",
++        source_size=getattr(media, "file_size", None) if media else None)
++    try:
++        await panel.render(force=True)
++        src = ""
++        # Telegram video: it has to be on disk to be uploaded to the cloud.
++        if media is not None:
++            src = os.path.join(work, "src_" + name)
++
++            async def tg_progress(current: int, total: int) -> None:
++                if total:
++                    await panel.cb(STEP_DL)(current / total * 100)
++            await panel.enter(STEP_DL)
++            await client.download_media(media, file_name=src, progress=tg_progress)
++            if not os.path.isfile(src):
++                raise RuntimeError("Le téléchargement a échoué.")
++            panel.source_size = os.path.getsize(src)
++
++        out = ""
++        await panel.enter(STEP_WM)
++        if cc_keys:
++            try:
++                height = 0
++                try:
++                    _, height, _ = await _probe(src or url, ffprobe)
++                except Exception:  # noqa: BLE001 — size is only a hint
++                    pass
++                out = await watermark_cloud(
++                    cc_keys, dest_dir=work, source_name=name,
++                    video_url=url, local_path=src, text=wm.text,
++                    image_path=wm.image, position=wm.position,
++                    opacity=wm.opacity,
++                    font_size=font_size_for(height, wm.text_size),
++                    process_cb=panel.cb(STEP_WM), download_cb=panel.cb(STEP_RX))
++            except Exception as exc:  # noqa: BLE001 — CancelledError passes through
++                log.warning("cloud watermark failed (%s): local fallback", exc)
++                out = ""
++                panel.engine_line = "⚠️ Cloud indisponible → repli local rapide"
++                await panel.render(force=True)
++
++        if not out:                                   # fast local fallback
++            if not src:
++                src = os.path.join(work, "src_" + name)
++                panel.engine_line = "Téléchargement du lien…"
++                await panel.render(force=True)
++                await fc._download_file(url, src, panel.cb(STEP_WM))
++                panel.source_size = os.path.getsize(src)
++            out = os.path.join(work, os.path.splitext(name)[0] + ".mp4")
++
++            async def on_engine(label: str) -> None:
++                panel.engine_line = f"FFmpeg · {label}"
++                await panel.render(force=True)
++
++            slot = encode_slot()
++            if slot.locked():
++                panel.engine_line = "⏳ En attente d'un autre encodage…"
++                await panel.render(force=True)
++            async with slot:
++                await encode_mp4(src, out, wm, ffmpeg=ffmpeg, ffprobe=ffprobe,
++                                 progress_cb=panel.cb(STEP_WM), on_engine=on_engine)
++        if src and os.path.exists(src):
++            os.remove(src)
++
++        limit_mb = int(os.environ.get("MAX_OUTPUT_SIZE_MB") or 2000)
++        out_size = os.path.getsize(out)
++        if out_size > limit_mb * 1024 ** 2:
++            raise RuntimeError(f"Le fichier fait {_fr_size(out_size)}, au-dessus "
++                               f"de la limite Telegram ({limit_mb} Mo).")
++
++        await panel.enter(STEP_TG)
++        await _send_like_bot(client, chat_id, user_id, out, work,
++                             os.path.basename(out), "Watermark cloud", started,
++                             panel.cb(STEP_TG))
++        try:
++            await status.delete()
++        except Exception:  # noqa: BLE001
++            pass
++    except Exception as exc:  # noqa: BLE001
++        log.exception("cloud watermark job failed")
++        await _safe_edit(status, f"❌ Échec : {str(exc)[:300]}")
++    finally:
++        shutil.rmtree(work, ignore_errors=True)
+diff --git a/bot/handlers/gpu_cmd.py b/bot/handlers/gpu_cmd.py
+index 4001a9a..462c9e9 100644
+--- a/bot/handlers/gpu_cmd.py
++++ b/bot/handlers/gpu_cmd.py
+@@ -29,7 +29,7 @@ async def gpu_cmd(client: Client, message: Message) -> None:
+                  else "🎮 GPU : aucun visible")
+     if st.nvenc_ok:
+         lines += ["⚡ NVENC : ✅ utilisable",
+-                  "➡️ <code>/mp4</code> et <code>/watermark</code> encodent avec le GPU "
++                  "➡️ <code>/watermark</code> et <code>/cloud_watermark</code> (repli local) encodent avec le GPU "
+                   "(repli automatique sur le CPU en cas de souci)."]
+     else:
+         lines += [f"⚡ NVENC : ❌ {st.reason}",
+@@ -39,8 +39,8 @@ async def gpu_cmd(client: Client, message: Message) -> None:
+                          "d'exécution → GPU, puis relance le launcher.")
+         else:
+             lines.append("\nRelance le launcher : il tente d'installer la bibliothèque "
+-                         "NVENC. En attendant, réduis le travail du CPU avec "
+-                         "<code>/mp4 magnet… 720</code>.")
++                         "NVENC. En attendant, l'encodage reste sur le CPU "
++                         "(x264 rapide).")
+     lines += ["", f"🎞️ FFmpeg {ver}"]
+     try:
+         await wait.edit_text("\n".join(lines), parse_mode=enums.ParseMode.HTML)
+diff --git a/bot/handlers/magnet_mp4.py b/bot/handlers/magnet_mp4.py
+deleted file mode 100644
+index fdd7804..0000000
+--- a/bot/handlers/magnet_mp4.py
++++ /dev/null
+@@ -1,328 +0,0 @@
+-"""/mp4 <magnet> — direct torrent → simple MP4 (+ watermark), without Seedr.
+-
+-aria2c downloads the chosen video, then ONE FFmpeg pass converts it to MP4 and
+-burns the watermark in the same encode. Live French panel with ❌ Annuler,
+-same look as the cloud compression (cancel button handled by `ccx_cancel`).
+-"""
+-from __future__ import annotations
+-
+-import asyncio
+-import logging
+-import os
+-import re
+-import secrets
+-import shutil
+-import tempfile
+-import time
+-
+-from pyrogram import Client, StopPropagation, enums, filters
+-from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
+-                            InlineKeyboardMarkup, Message)
+-
+-from bot.handlers.cloud_compress import (
+-    _ACTIVE, _CANCELLED, _OWNERS, _CloudPanel, _allowed, _safe_edit,
+-    _send_like_bot)
+-from bot.services import torrent_dl as td
+-from bot.services.smart_rename import build_final_name, resolution_label
+-from bot.services.watermark import WatermarkSettings, encode_mp4, encode_slot
+-from bot.ui.panels import _fr_size
+-from bot.utils.validation import MAGNET_IN_TEXT, ValidationError, validate_magnet
+-
+-log = logging.getLogger(__name__)
+-
+-HEIGHTS = ("360", "480", "720", "1080")
+-PENDING_TTL = 900          # seconds the file list stays clickable
+-MAX_BUTTONS = 20
+-
+-USAGE = (
+-    "🧲 <b>Torrent → MP4</b> (sans Seedr)\n\n"
+-    "<code>/mp4 magnet:?xt=urn:btih:…</code>  → 720p max, rapide\n"
+-    "<code>/mp4 magnet:?… 480</code>  → plus petit et encore plus rapide\n"
+-    "<code>/mp4 magnet:?… orig</code>  → résolution d'origine (plus lent)\n"
+-    "<code>/mp4 magnet:?… sans</code>  → sans watermark (quasi instantané si la "
+-    "vidéo est déjà en H.264)\n\n"
+-    "Tu peux aussi répondre à un message contenant le magnet avec /mp4.\n"
+-    "Le bot télécharge la vidéo, la convertit en MP4 et ajoute ton watermark "
+-    "en même temps. Sous-titres non inclus."
+-)
+-
+-# token → state of a torrent waiting for the user to pick a file
+-_PENDING: dict[str, dict] = {}
+-
+-
+-def _default_height() -> int | None:
+-    """MP4_MAX_HEIGHT (default 720): fewer pixels = a much faster encode.
+-    "0" or "orig" keeps the original resolution."""
+-    raw = (os.environ.get("MP4_MAX_HEIGHT") or "720").strip().lower()
+-    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+-
+-
+-def parse_mp4_args(words: list[str]) -> tuple[int | None, bool]:
+-    """(max height or None = original, no_watermark) from the extra words."""
+-    words = [w.lower() for w in words]
+-    height = next((int(w) for w in words if w in HEIGHTS), None)
+-    if height is None and not any(w in ("orig", "original") for w in words):
+-        height = _default_height()
+-    no_wm = any(w in ("sans", "nowm", "sanswm") for w in words)
+-    return height, no_wm
+-
+-
+-def _base_dir() -> str:
+-    return os.environ.get("DOWNLOAD_DIR") or tempfile.gettempdir()
+-
+-
+-def _owner_ok(uid: int, owner_uid: int) -> bool:
+-    return uid == owner_uid or str(uid) == os.environ.get("OWNER_ID", "")
+-
+-
+-def _drop_pending(tok: str) -> None:
+-    st = _PENDING.pop(tok, None)
+-    if st:
+-        if st.get("timer"):
+-            st["timer"].cancel()
+-        shutil.rmtree(st["work"], ignore_errors=True)
+-
+-
+-# ── command ──────────────────────────────────────────────────────────────
+-@Client.on_message(filters.command(["mp4", "mdl"]) & filters.private)
+-async def mp4_cmd(client: Client, message: Message) -> None:
+-    user_id = message.from_user.id if message.from_user else 0
+-    if not _allowed(user_id):
+-        await message.reply_text("⛔ Accès refusé.")
+-        return
+-    text = message.text or message.caption or ""
+-    reply = message.reply_to_message
+-    if reply:
+-        text += " " + (reply.text or reply.caption or "")
+-    m = MAGNET_IN_TEXT.search(text)
+-    if not m:
+-        await message.reply_text(USAGE, parse_mode=enums.ParseMode.HTML)
+-        return
+-    magnet = m.group(0)
+-    try:
+-        validate_magnet(magnet)
+-    except ValidationError as exc:
+-        await message.reply_text(f"⚠️ {exc}")
+-        return
+-    height, no_wm = parse_mp4_args(text.replace(magnet, " ").split()[1:])
+-
+-    status = await message.reply_text("🧲 Récupération des infos du torrent…")
+-    await run_magnet_job(client, message.chat.id, user_id, status,
+-                         magnet=magnet, height=height, no_wm=no_wm)
+-
+-
+-# ── job runner (cancellable like the cloud compression) ──────────────────
+-async def run_magnet_job(client, chat_id: int, user_id: int, status, *,
+-                         magnet: str, height: int | None, no_wm: bool = False,
+-                         work: str | None = None,
+-                         torrent_path: str | None = None,
+-                         chosen: "td.TorrentFile | None" = None) -> None:
+-    token = secrets.token_hex(4)
+-    task = asyncio.ensure_future(_process(
+-        client, chat_id, user_id, status, magnet=magnet, height=height,
+-        no_wm=no_wm, work=work, torrent_path=torrent_path, chosen=chosen,
+-        token=token))
+-    _ACTIVE[token] = task
+-    _OWNERS[token] = user_id
+-    try:
+-        await task
+-    except asyncio.CancelledError:
+-        if token in _CANCELLED:
+-            return
+-        task.cancel()
+-        raise
+-    finally:
+-        _ACTIVE.pop(token, None)
+-        _OWNERS.pop(token, None)
+-        _CANCELLED.discard(token)
+-
+-
+-async def _process(client, chat_id: int, user_id: int, status, *, magnet: str,
+-                   height: int | None, no_wm: bool, work: str | None,
+-                   torrent_path: str | None, chosen, token: str) -> None:
+-    aria2c = os.environ.get("ARIA2C_PATH") or "aria2c"
+-    ffmpeg = os.environ.get("FFMPEG_PATH") or "ffmpeg"
+-    ffprobe = os.environ.get("FFPROBE_PATH") or "ffprobe"
+-    trackers = td.trackers_from_env()
+-    wm = WatermarkSettings() if no_wm else WatermarkSettings.from_env()
+-    started = time.monotonic()
+-
+-    if work is None:
+-        base = _base_dir()
+-        os.makedirs(base, exist_ok=True)
+-        work = tempfile.mkdtemp(prefix="mp4dl_", dir=base)
+-    keep_work = False
+-
+-    steps = ["Métadonnées", "Téléchargement",
+-             "Encodage + watermark" if wm.enabled else "Conversion MP4",
+-             "Envoi Telegram"]
+-    size_label = f"{height}p max" if height else "Original"
+-    panel = _CloudPanel(
+-        status, token, steps=steps, size_label=size_label, title="TORRENT → MP4",
+-        filename="magnet", profile_line=f"MP4 · H.264 · {size_label}",
+-        engine_line="aria2 + FFmpeg" + (" · watermark" if wm.enabled else ""))
+-    try:
+-        # ① metadata
+-        if torrent_path is None:
+-            await panel.render(force=True)
+-            torrent_path = await td.fetch_torrent(
+-                magnet, os.path.join(work, "meta"), aria2c=aria2c,
+-                trackers=trackers)
+-        with open(torrent_path, "rb") as fh:
+-            tname, files = td.parse_torrent(fh.read())
+-        videos = [f for f in files if f.is_video]
+-        if not videos:
+-            raise td.TorrentError("Aucun fichier vidéo dans ce torrent.")
+-
+-        if chosen is None:
+-            if len(videos) > 1:
+-                keep_work = await _ask_which(status, user_id, chat_id, magnet,
+-                                             height, no_wm, work, torrent_path,
+-                                             tname, videos)
+-                return
+-            chosen = videos[0]
+-
+-        panel.filename = chosen.name
+-        panel.source_size = chosen.size
+-        free = shutil.disk_usage(work).free
+-        if free < chosen.size * 2.2 + 300 * 1024 ** 2:
+-            raise td.TorrentError(
+-                f"Pas assez d'espace disque : {_fr_size(free)} libres pour "
+-                f"un fichier de {_fr_size(chosen.size)}.")
+-
+-        # ② download
+-        await panel.enter("Téléchargement")
+-
+-        async def dl_cb(pct: float, info: dict) -> None:
+-            panel.pct = pct
+-            panel.written = info["written"] or None
+-            ips = f"{_fr_size(info['speed'])}/s" if info["speed"] else "…"
+-            panel.speed = f"{ips} · {info['conns']} connexions"
+-            panel.eta = info["eta"]
+-            await panel.render()
+-
+-        dl_dir = os.path.join(work, "dl")
+-        await td.download_file(torrent_path, chosen.index, dl_dir, aria2c=aria2c,
+-                               progress_cb=dl_cb, trackers=trackers)
+-        src = td.local_path(dl_dir, tname, files, chosen)
+-        if not os.path.isfile(src):
+-            raise td.TorrentError("Le fichier téléchargé est introuvable.")
+-
+-        # ③ one pass: MP4 + watermark
+-        await panel.enter(steps[2])
+-        out_name = build_final_name(
+-            chosen.name, override_quality=resolution_label(height) if height else None,
+-            output_ext="mp4")
+-        out = os.path.join(work, out_name)
+-        enc_cb = panel.cb(steps[2])
+-
+-        async def on_engine(label: str) -> None:
+-            panel.engine_line = f"FFmpeg · {label}"
+-            await panel.render(force=True)
+-
+-        slot = encode_slot()
+-        if slot.locked():
+-            panel.engine_line = "⏳ En attente d'un autre encodage…"
+-            await panel.render(force=True)
+-        async with slot:
+-            await encode_mp4(src, out, wm, max_height=height, ffmpeg=ffmpeg,
+-                             ffprobe=ffprobe, progress_cb=enc_cb,
+-                             on_engine=on_engine)
+-        os.remove(src)                      # free the disk before the upload
+-
+-        limit_mb = int(os.environ.get("MAX_OUTPUT_SIZE_MB") or 2000)
+-        out_size = os.path.getsize(out)
+-        if out_size > limit_mb * 1024 ** 2:
+-            raise td.TorrentError(
+-                f"Le MP4 fait {_fr_size(out_size)}, au-dessus de la limite "
+-                f"Telegram ({limit_mb} Mo). Relance avec une taille max : "
+-                f"/mp4 <magnet> 720")
+-
+-        # ④ upload
+-        await panel.enter("Envoi Telegram")
+-        label = "Original" if not height else f"{height}p"
+-        await _send_like_bot(client, chat_id, user_id, out, work, out_name,
+-                             f"Torrent · {label} · mp4", started,
+-                             panel.cb("Envoi Telegram"))
+-        try:
+-            await status.delete()
+-        except Exception:  # noqa: BLE001
+-            pass
+-    except td.TorrentError as exc:
+-        await _safe_edit(status, f"❌ {exc}")
+-    except Exception as exc:  # noqa: BLE001
+-        log.exception("magnet mp4 failed")
+-        await _safe_edit(status, f"❌ Échec : {str(exc)[:300]}")
+-    finally:
+-        if not keep_work:
+-            shutil.rmtree(work, ignore_errors=True)
+-
+-
+-async def _ask_which(status, user_id: int, chat_id: int, magnet: str,
+-                     height: int | None, no_wm: bool, work: str, torrent_path: str,
+-                     tname: str, videos: list) -> bool:
+-    """Several videos: let the user pick one. Returns True (work dir kept)."""
+-    tok = secrets.token_hex(4)
+-    shown = videos[:MAX_BUTTONS]
+-    rows = []
+-    for n, f in enumerate(shown, 1):
+-        label = f"{n}. {f.name}"
+-        label = (label[:46] + "…") if len(label) > 47 else label
+-        rows.append([InlineKeyboardButton(f"🎬 {label} · {_fr_size(f.size)}",
+-                                          callback_data=f"mpf:{tok}:{f.index}")])
+-    rows.append([InlineKeyboardButton("❌ Annuler", callback_data=f"mpf:{tok}:x")])
+-    extra = (f"\n<i>({len(videos) - MAX_BUTTONS} autres fichiers non affichés)</i>"
+-             if len(videos) > MAX_BUTTONS else "")
+-    await _safe_edit(
+-        status,
+-        f"🧲 <b>Plusieurs vidéos dans ce torrent</b>\n<code>{tname[:80]}</code>"
+-        f"\n\nChoisis celle à convertir en MP4 :{extra}",
+-        reply_markup=InlineKeyboardMarkup(rows),
+-        parse_mode=enums.ParseMode.HTML)
+-    loop = asyncio.get_running_loop()
+-    _PENDING[tok] = {
+-        "user_id": user_id, "chat_id": chat_id, "magnet": magnet,
+-        "height": height, "no_wm": no_wm, "work": work,
+-        "torrent_path": torrent_path,
+-        "videos": {f.index: f for f in shown},
+-        "timer": loop.call_later(PENDING_TTL, _expire, tok, status),
+-    }
+-    return True
+-
+-
+-def _expire(tok: str, status) -> None:
+-    if tok in _PENDING:
+-        _drop_pending(tok)
+-        asyncio.ensure_future(_safe_edit(
+-            status, "⌛ Choix expiré. Relance /mp4 avec le magnet."))
+-
+-
+-@Client.on_callback_query(filters.regex(r"^mpf:([0-9a-f]{8}):(\d+|x)$"), group=-1)
+-async def mpf_choose(client: Client, cb: CallbackQuery) -> None:
+-    tok, sel = cb.matches[0].group(1), cb.matches[0].group(2)
+-    uid = cb.from_user.id if cb.from_user else 0
+-    st = _PENDING.get(tok)
+-    if st is None:
+-        await cb.answer("Ce choix a expiré. Relance /mp4.", show_alert=True)
+-    elif not _owner_ok(uid, st["user_id"]):
+-        await cb.answer("Ce torrent n'est pas le tien.", show_alert=True)
+-    elif sel == "x":
+-        _drop_pending(tok)
+-        await cb.answer("Annulé.")
+-        await _safe_edit(cb.message, "❌ <b>Conversion annulée.</b>",
+-                         parse_mode=enums.ParseMode.HTML)
+-    else:
+-        chosen = st["videos"].get(int(sel))
+-        if chosen is None:
+-            await cb.answer("Fichier inconnu.", show_alert=True)
+-        else:
+-            st = _PENDING.pop(tok)
+-            if st.get("timer"):
+-                st["timer"].cancel()
+-            await cb.answer("C'est parti !")
+-            asyncio.ensure_future(run_magnet_job(
+-                client, st["chat_id"], st["user_id"], cb.message,
+-                magnet=st["magnet"], height=st["height"], no_wm=st["no_wm"],
+-                work=st["work"],
+-                torrent_path=st["torrent_path"], chosen=chosen))
+-    raise StopPropagation
+diff --git a/bot/handlers/text_input.py b/bot/handlers/text_input.py
+index 8f9a1fd..9d25dd4 100644
+--- a/bot/handlers/text_input.py
++++ b/bot/handlers/text_input.py
+@@ -21,6 +21,7 @@ _URL_RE = re.compile(r"https?://\S+", re.I)
+     "mediainfo", "extract", "extractsub", "extractaudio", "convertsub",
+     "presets", "settings", "queue", "status", "cancel", "history",
+     "grant", "revoke", "subs", "subscriptions", "access", "myaccess",
++    "watermark", "cloud_watermark", "ccompress",
+ ]), group=2)
+ async def on_text(_: Client, message: Message) -> None:
+     rt = get_runtime()
+diff --git a/bot/jobs/worker.py b/bot/jobs/worker.py
+index 46a2387..537937a 100644
+--- a/bot/jobs/worker.py
++++ b/bot/jobs/worker.py
+@@ -661,6 +661,29 @@ async def _run_download(rt: Runtime, job: Job, input_path: Path, work: Path,
+     size = final.stat().st_size
+     if size == 0:
+         raise DownloadError("The downloaded file is empty.")
++
++    # Several voices in the file → keep only the French one. Stream copy (no
++    # re-encode), so it takes seconds; on any failure the file is sent as is.
++    from bot.services.audio_pick import keep_only_audio, should_filter
++    only_fr = False
++    try:
++        pre = await probe_media(str(final), ffprobe=cfg.ffprobe_path)
++    except ProbeError:
++        pre = None
++    fr_idx = should_filter(pre.audio) if pre is not None else None
++    if fr_idx is not None:
++        token.raise_if_cancelled()
++        await reporter.update(
++            "🇫🇷 <b>VOIX FRANÇAISE</b>\n" + panels.SEP + "\n"
++            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
++            "Conservation de la piste audio française uniquement…",
++            reply_markup=keyboards.cancel_only(job.id), force=True,
++        )
++        fr_tmp = final.with_name(final.stem + ".fr" + final.suffix)
++        if await keep_only_audio(final, fr_tmp, fr_idx, ffmpeg=cfg.ffmpeg_path):
++            fr_tmp.replace(final)
++            size = final.stat().st_size
++            only_fr = True
+     if size > cfg.max_output_size:
+         raise ValidationError(
+             f"The file ({size // 1024**2} MB) exceeds the configured upload "
+@@ -719,7 +742,8 @@ async def _run_download(rt: Runtime, job: Job, input_path: Path, work: Path,
+         panels.done_panel(
+             filename=final.name, out_size=size,
+             elapsed=time.monotonic() - started,
+-            settings_line="Downloaded as-is", job_id=job.id,
++            settings_line=("Voix française uniquement" if only_fr
++                           else "Downloaded as-is"), job_id=job.id,
+         ),
+         force=True,
+     )
+diff --git a/bot/services/audio_pick.py b/bot/services/audio_pick.py
+new file mode 100644
+index 0000000..cf889cc
+--- /dev/null
++++ b/bot/services/audio_pick.py
+@@ -0,0 +1,96 @@
++"""Automatic French-audio selection for files that carry several voices.
++
++Pure helpers (`pick_french_audio`) plus one fast stream-copy remux
++(`keep_only_audio`). No re-encoding is ever done here: the chosen audio track is
++copied bit-for-bit, so even a multi-GB file is processed in seconds.
++"""
++from __future__ import annotations
++
++import asyncio
++import logging
++import os
++import re
++from pathlib import Path
++from typing import Sequence
++
++log = logging.getLogger(__name__)
++
++# ISO 639-1/2 codes (and a few BCP-47 variants) that mean "French".
++_FR_CODES = {"fr", "fre", "fra", "french", "francais", "français"}
++# Track titles that mean French even when the language tag is missing ("und").
++_FR_TITLE = re.compile(
++    r"\b(fran[cç]ais|french|truefrench|vff|vfq|vfi|vfb|vf)\b", re.IGNORECASE)
++# Tracks to avoid when several French ones exist (commentary, audio description).
++_BAD_TITLE = re.compile(
++    r"comment|audio[\s_-]*desc|descriptive|\bad\b|karaoke|sdh", re.IGNORECASE)
++
++
++def _is_french(language: str, title: str) -> bool:
++    lang = (language or "").strip().lower().replace("_", "-")
++    if lang.split("-")[0] in _FR_CODES:
++        return True
++    return bool(_FR_TITLE.search(title or ""))
++
++
++def pick_french_audio(audio: Sequence) -> int | None:
++    """Position (0-based, among the AUDIO streams) of the French track.
++
++    `audio` is `MediaInfo.audio` (objects with `.language` and `.title`).
++    Returns None when no track is French, so callers keep their default.
++    A normal French track is preferred over commentary / audio description.
++    """
++    french = [i for i, a in enumerate(audio)
++              if _is_french(getattr(a, "language", ""), getattr(a, "title", ""))]
++    if not french:
++        return None
++    for i in french:
++        if not _BAD_TITLE.search(getattr(audio[i], "title", "") or ""):
++            return i
++    return french[0]
++
++
++def should_filter(audio: Sequence) -> int | None:
++    """Index of the French track, but only when there are SEVERAL audio tracks
++    (nothing to filter on a single-voice file)."""
++    if len(audio) < 2:
++        return None
++    return pick_french_audio(audio)
++
++
++async def keep_only_audio(src: str | Path, dst: str | Path, audio_index: int, *,
++                          ffmpeg: str = "ffmpeg") -> bool:
++    """Stream-copy `src` to `dst` keeping the video, ONE audio track and (for
++    Matroska) the subtitles/fonts. Returns True on success; on any failure the
++    partial output is removed and False is returned (caller keeps the original).
++    """
++    src, dst = str(src), str(dst)
++    is_mkv = Path(dst).suffix.lower() in (".mkv", ".mka", ".webm")
++    maps = ["-map", "0:v?", "-map", f"0:a:{audio_index}"]
++    if is_mkv:
++        maps += ["-map", "0:s?", "-map", "0:t?"]
++    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
++           "-i", src, *maps, "-c", "copy", "-map_chapters", "0"]
++    if Path(dst).suffix.lower() in (".mp4", ".m4v", ".mov"):
++        cmd += ["-movflags", "+faststart"]
++    cmd.append(dst)
++    proc = await asyncio.create_subprocess_exec(
++        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
++    try:
++        _, err = await proc.communicate()
++    except asyncio.CancelledError:
++        proc.kill()
++        _remove(dst)
++        raise
++    if proc.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 0:
++        return True
++    log.warning("French-audio remux failed: %s",
++                (err or b"").decode(errors="replace")[-200:])
++    _remove(dst)
++    return False
++
++
++def _remove(path: str) -> None:
++    try:
++        os.remove(path)
++    except OSError:
++        pass
+diff --git a/bot/services/cloudconvert.py b/bot/services/cloudconvert.py
+index 9b332b3..c6bafde 100644
+--- a/bot/services/cloudconvert.py
++++ b/bot/services/cloudconvert.py
+@@ -110,7 +110,8 @@ def _progress(job: dict) -> tuple[float, str]:
+     finished = sum(1 for t in tasks if str(t.get("status")).lower() == "finished")
+     pct = min(95.0, finished / len(tasks) * 100.0) if tasks else 0.0
+     running = next((t.get("name") for t in tasks if str(t.get("status")).lower() == "processing"), None)
+-    label = {"import-video": "Import", "convert": "Compression", "export": "Export"}.get(running or "", "CloudConvert")
++    label = {"import-video": "Import", "convert": "Compression", "export": "Export",
++             "watermark": "Watermark", "import-logo": "Import"}.get(running or "", "CloudConvert")
+     return pct, f"{label} · {pct:.0f}%"
+ 
+ 
+@@ -235,3 +236,122 @@ async def compress_with_fallback(
+             log.warning("Compression via %s failed: %s", name, exc)
+             last_exc = exc
+     raise RuntimeError(f"Toutes les compressions cloud ont échoué: {last_exc}")
++
++
++# ── Watermark in the cloud (CloudConvert "watermark" operation) ──────────
++_CC_POSITION = {
++    "tr": ("top", "right"), "tl": ("top", "left"),
++    "br": ("bottom", "right"), "bl": ("bottom", "left"),
++    "c": ("center", "center"),
++}
++
++
++def build_watermark_payload(*, source_task: dict, output_filename: str,
++                            text: str = "", image_b64: str = "",
++                            image_name: str = "logo.png", position: str = "tr",
++                            opacity: float = 0.6, font_size: int = 36) -> dict:
++    """Job payload: import → watermark → export. Text is used when given,
++    otherwise the logo image (sent inline as base64)."""
++    vert, horiz = _CC_POSITION.get(position, _CC_POSITION["tr"])
++    wm: dict = {
++        "operation": "watermark", "input": "import-video",
++        "filename": os.path.basename(output_filename),
++        "layer": "above",
++        "position_vertical": vert, "position_horizontal": horiz,
++        "margin_vertical": 20, "margin_horizontal": 20,
++        "opacity": max(5, min(100, int(round(opacity * 100)))),
++    }
++    tasks: dict = {"import-video": source_task}
++    if text:
++        wm["text"] = text
++        wm["font_size"] = max(8, int(font_size))
++        wm["font_color"] = "#FFFFFF"
++    elif image_b64:
++        tasks["import-logo"] = {"operation": "import/base64",
++                                "file": image_b64, "filename": image_name}
++        wm["image"] = "import-logo"
++    else:
++        raise RuntimeError("Aucun watermark configuré (texte ou logo).")
++    tasks["watermark"] = wm
++    tasks["export"] = {"operation": "export/url", "input": "watermark"}
++    return {"tasks": tasks}
++
++
++def _task(job: dict, name: str) -> dict:
++    return next((t for t in job.get("tasks") or [] if t.get("name") == name), {})
++
++
++async def _run_watermark_job(api_key: str, payload: dict, out_path: str, *,
++                             upload_path: str = "",
++                             process_cb: ProgressCB = None,
++                             download_cb: ProgressCB = None) -> str:
++    from bot.services.freeconvert import _upload_file
++
++    job = await _post_job(api_key, payload)
++    job_id = job.get("id", "?")
++    try:
++        if upload_path:
++            form = None
++            for _ in range(30):
++                form = ((_task(job, "import-video").get("result") or {}).get("form"))
++                if form:
++                    break
++                await asyncio.sleep(1)
++                job = await _job_status(api_key, job_id)
++            if not form:
++                raise RuntimeError("CloudConvert n'a pas renvoyé de formulaire d'upload.")
++            await _upload_file(form["url"], form.get("parameters") or {}, upload_path)
++        job = await _wait_for_job(api_key, job_id, process_cb)
++    except BaseException:
++        await _delete_job(api_key, job_id)
++        raise
++    url = _export_url(job)
++    if not url:
++        raise RuntimeError("CloudConvert a terminé sans URL d'export.")
++    return await _download_file(url, out_path, download_cb)
++
++
++def _logo_b64(path: str) -> str:
++    import base64
++    try:
++        with open(path, "rb") as fh:
++            return base64.b64encode(fh.read()).decode()
++    except OSError:
++        return ""
++
++
++async def watermark_cloud(
++    api_keys: str,
++    *,
++    dest_dir: str,
++    source_name: str,
++    video_url: str = "",
++    local_path: str = "",
++    text: str = "",
++    image_path: str = "",
++    position: str = "tr",
++    opacity: float = 0.6,
++    font_size: int = 36,
++    process_cb: ProgressCB = None,
++    download_cb: ProgressCB = None,
++) -> str:
++    """Burn a watermark into a video on CloudConvert's servers and download
++    the result. Give either `video_url` (direct link, nothing is uploaded from
++    here) or `local_path` (uploaded to CloudConvert). Returns the local path.
++    """
++    if bool(video_url) == bool(local_path):
++        raise ValueError("Give exactly one of video_url / local_path.")
++    api_key = await pick_working_key(parse_api_keys(api_keys))
++    clean = os.path.basename(unquote(source_name)) or "video.mp4"
++    out_name = clean if "." in clean else clean + ".mp4"
++    out_path = os.path.join(dest_dir, "wm_" + out_name)
++    source = ({"operation": "import/url", "url": video_url} if video_url
++              else {"operation": "import/upload"})
++    payload = build_watermark_payload(
++        source_task=source, output_filename=out_name, text=text,
++        image_b64=("" if text else _logo_b64(image_path)),
++        image_name=os.path.basename(image_path) or "logo.png",
++        position=position, opacity=opacity, font_size=font_size)
++    return await _run_watermark_job(
++        api_key, payload, out_path, upload_path=local_path,
++        process_cb=process_cb, download_cb=download_cb)
+diff --git a/bot/services/planner.py b/bot/services/planner.py
+index 6036fc3..84c4421 100644
+--- a/bot/services/planner.py
++++ b/bot/services/planner.py
+@@ -7,6 +7,7 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass, field
+ 
++from bot.services.audio_pick import should_filter
+ from bot.services.encoding import (
+     EncodePlan,
+     calc_video_bitrate_kbps,
+@@ -84,16 +85,26 @@ def plan_from_options(
+         )
+ 
+     # ── Audio ───────────────────────────────────────────────────────────
++    # An explicit pick (wizard) wins. Otherwise, a file with several voices
++    # automatically keeps the French one only (the encode maps a single audio
++    # track, so this costs nothing).
++    if options.get("audio_stream") is not None:
++        plan.audio_stream = int(options["audio_stream"])
++    else:
++        fr = should_filter(media.audio)
++        if fr is not None:
++            plan.audio_stream = fr
++            warnings.append("🇫🇷 Piste audio française sélectionnée automatiquement.")
++    sel = plan.audio_stream or 0
+     audio = str(options.get("audio", default_audio))
+     if audio == "copy":
+         plan.audio_codec = "copy"
+-        probed = media.audio[0].bitrate // 1000 if media.audio else 0
++        probed = (media.audio[sel].bitrate // 1000
++                  if media.audio and sel < len(media.audio) else 0)
+         plan.audio_bitrate_kbps = probed or 128
+     else:
+         plan.audio_codec = "libopus" if audio == "opus" else "aac"
+         plan.audio_bitrate_kbps = int(options.get("audio_bitrate", 128))
+-    if options.get("audio_stream") is not None:
+-        plan.audio_stream = int(options["audio_stream"])
+ 
+     # ── Rate control ────────────────────────────────────────────────────
+     quality = str(options.get("quality", "bal"))
+diff --git a/bot/services/watermark.py b/bot/services/watermark.py
+index 41fed98..f300ecb 100644
+--- a/bot/services/watermark.py
++++ b/bot/services/watermark.py
+@@ -244,7 +244,7 @@ _ENC_SEM: "asyncio.Semaphore | None" = None
+ 
+ 
+ def encode_slot() -> "asyncio.Semaphore":
+-    """Shared limit for /mp4 and /watermark encodes (MP4_CONCURRENT_ENCODES,
++    """Shared limit for /watermark and /cloud_watermark encodes (MP4_CONCURRENT_ENCODES,
+     default 1): on Colab's 2 CPU cores two parallel encodes are each twice as
+     slow, so extra jobs wait their turn instead."""
+     global _ENC_SEM
+@@ -263,7 +263,7 @@ _MP4_AUDIO_COPY = ("aac", "mp3", "ac3", "eac3")
+ async def _probe_streams(path: str, ffprobe: str) -> dict:
+     proc = await asyncio.create_subprocess_exec(
+         ffprobe, "-v", "error", "-show_entries",
+-        "stream=codec_type,codec_name,pix_fmt,width,height:format=duration",
++        "stream=codec_type,codec_name,pix_fmt,width,height:stream_tags=language,title:format=duration",
+         "-of", "json", path,
+         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+     out, _ = await proc.communicate()
+@@ -277,7 +277,7 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
+     """Convert any video to a plain MP4 (H.264 + AAC) and burn the watermark
+     in the SAME encode. Raises RuntimeError on failure (unlike apply_watermark).
+ 
+-    - first video stream + first audio stream only, no subtitles/chapters;
++    - first video stream + ONE audio stream (the French one when several voices), no subtitles/chapters;
+     - audio is copied when already MP4-compatible, otherwise AAC 192k;
+     - video is stream-copied when nothing needs to change (H.264 8-bit, no
+       watermark, no resize), which makes the conversion almost instant;
+@@ -290,7 +290,17 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
+     data = await _probe_streams(src, ffprobe)
+     streams = data.get("streams") or []
+     video = next((s for s in streams if s.get("codec_type") == "video"), None)
+-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
++    audios = [s for s in streams if s.get("codec_type") == "audio"]
++    audio = audios[0] if audios else None
++    # Several voices → keep the French one only (copy / AAC, no extra cost).
++    from types import SimpleNamespace
++    from bot.services.audio_pick import should_filter
++    fr_idx = should_filter([SimpleNamespace(
++        language=(a.get("tags") or {}).get("language", ""),
++        title=(a.get("tags") or {}).get("title", "")) for a in audios])
++    audio_pos = fr_idx or 0
++    if fr_idx is not None:
++        audio = audios[fr_idx]
+     if not video or not video.get("width"):
+         raise RuntimeError("Aucun flux vidéo dans ce fichier.")
+     try:
+@@ -317,7 +327,7 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
+         wm_logo_width_pct=settings.logo_width, wm_font=settings.font,
+         wm_out_width=out_w, wm_out_height=out_h)
+ 
+-    maps = ["-map", "0:v:0"] + (["-map", "0:a:0"] if audio else [])
++    maps = ["-map", "0:v:0"] + (["-map", f"0:a:{audio_pos}"] if audio else [])
+     acodec = (audio or {}).get("codec_name") or ""
+     audio_args = ([] if not audio else
+                   ["-c:a", "copy"] if acodec in _MP4_AUDIO_COPY else
+diff --git a/bot/ui/messages.py b/bot/ui/messages.py
+index a1420e1..84c2fde 100644
+--- a/bot/ui/messages.py
++++ b/bot/ui/messages.py
+@@ -31,6 +31,8 @@ HELP = (
+     "🔄 /convert — change container / codec / resolution / audio\n"
+     "🔥 /hardsub — burn subtitles into a video\n"
+     "🌱 /seedr — Seedr account, storage and active transfers\n"
++    "💧 /watermark — add the watermark (local, fast)\n"
++    "☁️ /cloud_watermark — add the watermark in the cloud (fast)\n"
+     "📋 /mediainfo — full stream report for a file\n"
+     "📤 /extract · /extractsub · /extractaudio · /convertsub\n"
+     "🎛 /presets — list encoding presets\n"
+diff --git a/tests/test_audio_pick.py b/tests/test_audio_pick.py
+new file mode 100644
+index 0000000..d1ee0eb
+--- /dev/null
++++ b/tests/test_audio_pick.py
+@@ -0,0 +1,126 @@
++"""French-audio auto selection + cloud watermark payload."""
++from __future__ import annotations
++
++import asyncio
++import os
++import shutil
++import subprocess
++
++import pytest
++
++from bot.services.audio_pick import keep_only_audio, pick_french_audio, should_filter
++from bot.services.cloudconvert import build_watermark_payload
++from bot.services.ffprobe import AudioStream
++from bot.services.planner import plan_from_options
++from tests.conftest import make_media
++
++
++def aud(lang="und", title="", i=1):
++    return AudioStream(index=i, codec="aac", channels=2, language=lang,
++                       title=title, bitrate=128_000)
++
++
++def test_pick_by_language_code():
++    assert pick_french_audio([aud("jpn"), aud("fre"), aud("eng")]) == 1
++    assert pick_french_audio([aud("eng"), aud("fra")]) == 1
++    assert pick_french_audio([aud("fr-FR")]) == 0
++
++
++def test_pick_by_title_when_language_missing():
++    assert pick_french_audio([aud("und", "Japonais"), aud("und", "VFF 5.1")]) == 1
++    assert pick_french_audio([aud("und", "Français")]) == 0
++    assert pick_french_audio([aud("eng"), aud("und", "French AC3")]) == 1
++
++
++def test_no_french_returns_none():
++    assert pick_french_audio([aud("jpn"), aud("eng")]) is None
++    assert pick_french_audio([]) is None
++    # "vostfr" is a subtitle tag, not a French voice
++    assert pick_french_audio([aud("und", "VOSTFR")]) is None
++
++
++def test_prefers_real_track_over_commentary():
++    tracks = [aud("fre", "Commentaire du réalisateur"), aud("fre", "VF")]
++    assert pick_french_audio(tracks) == 1
++    assert pick_french_audio([aud("fre", "Audio Description")]) == 0
++
++
++def test_single_track_is_not_filtered():
++    assert should_filter([aud("fre")]) is None
++    assert should_filter([aud("jpn"), aud("fre")]) == 1
++
++
++def _multi_media(*tracks):
++    m = make_media()
++    m.audio = list(tracks)
++    return m
++
++
++def test_planner_auto_selects_french():
++    m = _multi_media(aud("jpn", i=1), aud("fre", i=2))
++    r = plan_from_options({"codec": "x264"}, m)
++    assert r.plan.audio_stream == 1
++    assert any("française" in w for w in r.warnings)
++
++
++def test_planner_explicit_choice_wins():
++    m = _multi_media(aud("jpn", i=1), aud("fre", i=2))
++    r = plan_from_options({"codec": "x264", "audio_stream": 0}, m)
++    assert r.plan.audio_stream == 0
++    assert not r.warnings
++
++
++def test_planner_single_audio_unchanged(media_1080):
++    r = plan_from_options({"codec": "x264"}, media_1080)
++    assert r.plan.audio_stream is None
++
++
++def test_planner_copy_uses_selected_track_bitrate():
++    a, b = aud("jpn", i=1), aud("fre", i=2)
++    b.bitrate = 256_000
++    r = plan_from_options({"codec": "x264", "audio": "copy"},
++                          _multi_media(a, b))
++    assert r.plan.audio_bitrate_kbps == 256
++
++
++def test_cloud_watermark_payload_text():
++    p = build_watermark_payload(
++        source_task={"operation": "import/url", "url": "https://x/v.mp4"},
++        output_filename="v.mp4", text="@Chan", position="br",
++        opacity=0.6, font_size=40)
++    wm = p["tasks"]["watermark"]
++    assert wm["operation"] == "watermark" and wm["text"] == "@Chan"
++    assert (wm["position_vertical"], wm["position_horizontal"]) == ("bottom", "right")
++    assert wm["opacity"] == 60 and wm["font_size"] == 40
++    assert p["tasks"]["export"]["input"] == "watermark"
++    assert "import-logo" not in p["tasks"]
++
++
++def test_cloud_watermark_payload_logo_and_empty():
++    p = build_watermark_payload(
++        source_task={"operation": "import/upload"}, output_filename="v.mp4",
++        image_b64="QUJD", image_name="logo.png")
++    assert p["tasks"]["import-logo"]["operation"] == "import/base64"
++    assert p["tasks"]["watermark"]["image"] == "import-logo"
++    with pytest.raises(RuntimeError):
++        build_watermark_payload(source_task={}, output_filename="v.mp4")
++
++
++@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg missing")
++def test_keep_only_audio_real_remux(tmp_path):
++    src, dst = str(tmp_path / "in.mkv"), str(tmp_path / "out.mkv")
++    subprocess.run(
++        ["ffmpeg", "-v", "error", "-y",
++         "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10",
++         "-f", "lavfi", "-i", "sine=d=1:f=440",
++         "-f", "lavfi", "-i", "sine=d=1:f=880",
++         "-map", "0:v", "-map", "1:a", "-map", "2:a",
++         "-metadata:s:a:0", "language=jpn", "-metadata:s:a:1", "language=fre",
++         "-c:v", "libx264", "-c:a", "aac", src], check=True)
++    ok = asyncio.run(keep_only_audio(src, dst, 1))
++    assert ok and os.path.getsize(dst) > 0
++    out = subprocess.run(
++        ["ffprobe", "-v", "error", "-select_streams", "a",
++         "-show_entries", "stream_tags=language", "-of", "csv=p=0", dst],
++        capture_output=True, text=True, check=True).stdout.split()
++    assert out == ["fre"]
