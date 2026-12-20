@@ -244,7 +244,7 @@ _ENC_SEM: "asyncio.Semaphore | None" = None
 
 
 def encode_slot() -> "asyncio.Semaphore":
-    """Shared limit for /mp4 and /watermark encodes (MP4_CONCURRENT_ENCODES,
+    """Shared limit for /watermark and /cloud_watermark encodes (MP4_CONCURRENT_ENCODES,
     default 1): on Colab's 2 CPU cores two parallel encodes are each twice as
     slow, so extra jobs wait their turn instead."""
     global _ENC_SEM
@@ -263,7 +263,7 @@ _MP4_AUDIO_COPY = ("aac", "mp3", "ac3", "eac3")
 async def _probe_streams(path: str, ffprobe: str) -> dict:
     proc = await asyncio.create_subprocess_exec(
         ffprobe, "-v", "error", "-show_entries",
-        "stream=codec_type,codec_name,pix_fmt,width,height:format=duration",
+        "stream=codec_type,codec_name,pix_fmt,width,height:stream_tags=language,title:format=duration",
         "-of", "json", path,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     out, _ = await proc.communicate()
@@ -277,7 +277,7 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
     """Convert any video to a plain MP4 (H.264 + AAC) and burn the watermark
     in the SAME encode. Raises RuntimeError on failure (unlike apply_watermark).
 
-    - first video stream + first audio stream only, no subtitles/chapters;
+    - first video stream + ONE audio stream (the French one when several voices), no subtitles/chapters;
     - audio is copied when already MP4-compatible, otherwise AAC 192k;
     - video is stream-copied when nothing needs to change (H.264 8-bit, no
       watermark, no resize), which makes the conversion almost instant;
@@ -290,7 +290,17 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
     data = await _probe_streams(src, ffprobe)
     streams = data.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    audio = audios[0] if audios else None
+    # Several voices → keep the French one only (copy / AAC, no extra cost).
+    from types import SimpleNamespace
+    from bot.services.audio_pick import should_filter
+    fr_idx = should_filter([SimpleNamespace(
+        language=(a.get("tags") or {}).get("language", ""),
+        title=(a.get("tags") or {}).get("title", "")) for a in audios])
+    audio_pos = fr_idx or 0
+    if fr_idx is not None:
+        audio = audios[fr_idx]
     if not video or not video.get("width"):
         raise RuntimeError("Aucun flux vidéo dans ce fichier.")
     try:
@@ -317,7 +327,7 @@ async def encode_mp4(src: str, dst: str, settings: WatermarkSettings, *,
         wm_logo_width_pct=settings.logo_width, wm_font=settings.font,
         wm_out_width=out_w, wm_out_height=out_h)
 
-    maps = ["-map", "0:v:0"] + (["-map", "0:a:0"] if audio else [])
+    maps = ["-map", "0:v:0"] + (["-map", f"0:a:{audio_pos}"] if audio else [])
     acodec = (audio or {}).get("codec_name") or ""
     audio_args = ([] if not audio else
                   ["-c:a", "copy"] if acodec in _MP4_AUDIO_COPY else

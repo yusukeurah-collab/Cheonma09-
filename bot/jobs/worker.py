@@ -661,6 +661,29 @@ async def _run_download(rt: Runtime, job: Job, input_path: Path, work: Path,
     size = final.stat().st_size
     if size == 0:
         raise DownloadError("The downloaded file is empty.")
+
+    # Several voices in the file → keep only the French one. Stream copy (no
+    # re-encode), so it takes seconds; on any failure the file is sent as is.
+    from bot.services.audio_pick import keep_only_audio, should_filter
+    only_fr = False
+    try:
+        pre = await probe_media(str(final), ffprobe=cfg.ffprobe_path)
+    except ProbeError:
+        pre = None
+    fr_idx = should_filter(pre.audio) if pre is not None else None
+    if fr_idx is not None:
+        token.raise_if_cancelled()
+        await reporter.update(
+            "🇫🇷 <b>VOIX FRANÇAISE</b>\n" + panels.SEP + "\n"
+            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
+            "Conservation de la piste audio française uniquement…",
+            reply_markup=keyboards.cancel_only(job.id), force=True,
+        )
+        fr_tmp = final.with_name(final.stem + ".fr" + final.suffix)
+        if await keep_only_audio(final, fr_tmp, fr_idx, ffmpeg=cfg.ffmpeg_path):
+            fr_tmp.replace(final)
+            size = final.stat().st_size
+            only_fr = True
     if size > cfg.max_output_size:
         raise ValidationError(
             f"The file ({size // 1024**2} MB) exceeds the configured upload "
@@ -719,7 +742,8 @@ async def _run_download(rt: Runtime, job: Job, input_path: Path, work: Path,
         panels.done_panel(
             filename=final.name, out_size=size,
             elapsed=time.monotonic() - started,
-            settings_line="Downloaded as-is", job_id=job.id,
+            settings_line=("Voix française uniquement" if only_fr
+                           else "Downloaded as-is"), job_id=job.id,
         ),
         force=True,
     )

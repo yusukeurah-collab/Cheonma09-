@@ -31,6 +31,8 @@ HELP = (
     "🔄 /convert — change container / codec / resolution / audio\n"
     "🔥 /hardsub — burn subtitles into a video\n"
     "🌱 /seedr — Seedr account, storage and active transfers\n"
+    "💧 /watermark — add the watermark (local, fast)\n"
+    "☁️ /cloud_watermark — add the watermark in the cloud (fast)\n"
     "📋 /mediainfo — full stream report for a file\n"
     "📤 /extract · /extractsub · /extractaudio · /convertsub\n"
     "🎛 /presets — list encoding presets\n"

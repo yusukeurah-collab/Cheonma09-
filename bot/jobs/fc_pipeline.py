@@ -25,6 +25,7 @@ from bot.jobs.models import InputType, Job
 from bot.jobs.states import JobStatus
 from bot.runtime import Runtime
 from bot.services import freeconvert
+from bot.services.audio_pick import keep_only_audio, should_filter
 from bot.services.codec_profiles import RESIZE_CHOICES
 from bot.services.dump import send_to_dumps
 from bot.services.extraction import extract_text_subtitle
@@ -193,6 +194,76 @@ async def _resolve_subtitle(rt: Runtime, job: Job, video_url: str,
     return str(prepared.path), media
 
 
+async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+                               media: MediaInfo | None, work: Path,
+                               token: CancelToken, reporter: ProgressReporter,
+                               style: str) -> tuple[str, MediaInfo | None]:
+    """Several voices in the source and one of them French → a local copy with
+    ONLY the French audio (stream copy, no re-encode) that FreeConvert will
+    import by upload instead of by URL. Returns (path, media); path is ""
+    when nothing has to be done or when anything goes wrong — the job then
+    carries on with the plain URL import, exactly as before.
+    """
+    from bot.services.download import DownloadError, download_url
+
+    cfg = rt.config
+    if media is None:
+        try:
+            media = await probe_media(video_url, ffprobe=cfg.ffprobe_path,
+                                      timeout=60)
+        except ProbeError as exc:
+            log.info("Job %s: audio probe failed (%s) — plain URL import",
+                     job.id, exc)
+            return "", None
+    fr = should_filter(media.audio)
+    if fr is None:
+        return "", media
+    if free_disk_bytes(cfg.work_dir) < (media.size or 0) * 2.5 + 1024**3:
+        log.warning("Job %s: not enough disk to isolate the French audio", job.id)
+        return "", media
+
+    suffix = Path(job.input_name).suffix.lower() or ".mkv"
+    src = work / "input" / f"src{suffix}"
+    out = work / "input" / f"fr{suffix}"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    stages = panels.pipeline_stages("download", with_subtitles=True)
+
+    async def _progress(done: int, total: int) -> None:
+        elapsed = time.monotonic() - started
+        await reporter.update(
+            panels.transfer_panel(
+                title="Voix française", icon="🇫🇷", filename=job.input_name,
+                done=done, total=total,
+                speed=done / elapsed if elapsed > 1 else 0.0, elapsed=elapsed,
+                source="Source 🔗", stages=stages, style=style),
+            reply_markup=keyboards.cancel_only(job.id),
+        )
+
+    try:
+        await download_url(video_url, src, max_bytes=cfg.max_input_size,
+                           progress_cb=_progress, cancel_token=token)
+        token.raise_if_cancelled()
+        await reporter.update(
+            "🇫🇷 <b>VOIX FRANÇAISE</b>\n" + panels.SEP + "\n"
+            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
+            "Conservation de la piste audio française uniquement…",
+            reply_markup=keyboards.cancel_only(job.id), force=True)
+        ok = await keep_only_audio(src, out, fr, ffmpeg=cfg.ffmpeg_path,
+                                   keep_subs=False)
+    except (DownloadError, OSError) as exc:
+        log.warning("Job %s: French-audio preparation failed (%s) — "
+                    "plain URL import", job.id, exc)
+        ok = False
+    finally:
+        src.unlink(missing_ok=True)
+    if not ok:
+        out.unlink(missing_ok=True)
+        return "", media
+    log.info("Job %s: French audio isolated (track %d) → %s", job.id, fr, out.name)
+    return str(out), media
+
+
 async def _ask_for_subtitle(rt: Runtime, job: Job, reporter: ProgressReporter,
                             reason: str) -> None:
     """No usable subtitle: pause the job and wait for a subtitle file."""
@@ -280,6 +351,19 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     except NeedSubtitle as exc:
         await _ask_for_subtitle(rt, job, reporter, exc.reason)
         return
+    token.raise_if_cancelled()
+
+    # Several voices → send FreeConvert a copy that has only the French one.
+    fr_local, media = await _french_audio_source(
+        rt, job, video_url, media, work, token, reporter, style)
+    if fr_local:
+        await reporter.update(
+            "☁️ <b>FREECONVERT</b>\n" + panels.SEP + "\n"
+            f"📄 <code>{panels.short_name(job.input_name)}</code>\n"
+            f"🎯 <i>{settings_line}</i>\n\n"
+            "📤 Envoi de la version voix française…",
+            reply_markup=keyboards.cancel_only(job.id), force=True)
+    fc_video_url = "" if fr_local else video_url
     token.raise_if_cancelled()
 
     # Source size: from the probe we just made, else the link-intake probe.
@@ -446,11 +530,12 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
 
         produced = await _cancellable(
             freeconvert.hardsub_remote_url_multi(
-                cfg.fc_keys_csv, video_url, job.input_name, sub_path,
+                cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
                 str(out_dir),
                 qualities={k: sizes[r] for k, r in keyed.items()},
                 quality_profile="balanced", style_key=style_key,
-                codec="h264", process_cb=_on_process,
+                codec="h264", local_video_path=fr_local,
+                process_cb=_on_process,
                 download_cb=_on_download, failures=fc_failures,
                 url_cb=((lambda k, u: _send_link(
                     _res_label(keyed[k]), u)) if send_link else None),
@@ -467,10 +552,11 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         res = resolutions[0]
         output = await _cancellable(
             freeconvert.hardsub_remote_url(
-                cfg.fc_keys_csv, video_url, job.input_name, sub_path,
+                cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
                 str(out_dir),
                 quality_profile="balanced", resize=sizes[res],
                 style_key=style_key, codec="h264",
+                local_video_path=fr_local,
                 process_cb=_on_process, download_cb=_on_download,
                 url_cb=((lambda u: _send_link("", u)) if send_link else None),
             ),

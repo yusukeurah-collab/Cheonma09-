@@ -483,6 +483,40 @@ def _encode_subtitle_b64(subtitle_path: str) -> str:
         return base64.b64encode(fh.read()).decode("ascii")
 
 
+def _source_task(video_url: str) -> dict:
+    """import/url for a remote video, import/upload for a local one
+    (video_url empty → the file is uploaded right after the job is created)."""
+    if video_url:
+        return {"operation": "import/url", "url": video_url}
+    return {"operation": "import/upload"}
+
+
+async def _post_job_with_source(api_key: str, payload: dict,
+                                local_video_path: str = "") -> dict:
+    """Create the job; when the video is a local file (import/upload), wait
+    for the upload form and send the file. The job is deleted on any failure."""
+    job = await _post_job(api_key, payload)
+    if not local_video_path:
+        return job
+    job_id = job.get("id", "?")
+    try:
+        form = None
+        for _ in range(30):
+            task = _find_task(job, "import-video")
+            form = ((task or {}).get("result") or {}).get("form")
+            if form:
+                break
+            await asyncio.sleep(2)
+            job = await _job_status(api_key, job_id)
+        if not form:
+            raise RuntimeError("FreeConvert n'a pas renvoyé de formulaire d'upload.")
+        await _upload_file(form["url"], form.get("parameters") or {}, local_video_path)
+    except BaseException:
+        await _delete_job(api_key, job_id)
+        raise
+    return job
+
+
 def _create_hardsub_payload(
     *,
     video_url: str,
@@ -512,10 +546,7 @@ def _create_hardsub_payload(
 
     return {
         "tasks": {
-            "import-video": {
-                "operation": "import/url",
-                "url": video_url,
-            },
+            "import-video": _source_task(video_url),
             "hardsub": {
                 "operation": "convert",
                 "input": "import-video",
@@ -543,6 +574,7 @@ async def hardsub_remote_url(
     resize: Optional[tuple[int, int]] = None,
     style_key: str = DEFAULT_STYLE_KEY,
     codec: Optional[str] = None,
+    local_video_path: str = "",
     process_cb: ProgressCB = None,
     download_cb: ProgressCB = None,
     url_cb: Optional[Callable[[str], Awaitable[None]]] = None,
@@ -606,7 +638,7 @@ async def hardsub_remote_url(
     )
     merge_fc_video_options(payload["tasks"]["hardsub"]["options"], fc_codec_opts, audio_kbps)
 
-    job = await _post_job(api_key, payload)
+    job = await _post_job_with_source(api_key, payload, local_video_path)
     job_id = job.get("id", "?")
     job = await _wait_for_job(api_key, job_id, process_cb)
     url = _export_url(job)
@@ -637,7 +669,7 @@ def _create_hardsub_multi_payload(
     de `qualities` — le sous-titre (déjà stylé) et la vidéo ne sont envoyés
     qu'une fois, quel que soit le nombre de sorties demandées."""
     tasks: dict = {
-        "import-video": {"operation": "import/url", "url": video_url},
+        "import-video": _source_task(video_url),
     }
     for quality, resize in qualities.items():
         options = {
@@ -697,6 +729,7 @@ async def hardsub_remote_url_multi(
     quality_profile: str = "balanced",
     style_key: str = DEFAULT_STYLE_KEY,
     codec: Optional[str] = None,
+    local_video_path: str = "",
     process_cb: ProgressCB = None,
     download_cb: ProgressCB = None,
     failures: Optional[dict[str, str]] = None,
@@ -761,7 +794,7 @@ async def hardsub_remote_url_multi(
         if task_name.startswith("convert_"):
             merge_fc_video_options(task["options"], fc_codec_opts, audio_kbps)
 
-    job = await _post_job(api_key, payload)
+    job = await _post_job_with_source(api_key, payload, local_video_path)
     job_id = job.get("id", "?")
     quality_names = list(qualities)
 
@@ -848,6 +881,7 @@ async def hardsub_remote_url_multi(
                 api_keys, video_url, source_name, subtitle_path, dest_dir,
                 quality_profile=quality_profile, resize=qualities[quality],
                 style_key=style_key, codec=codec,
+                local_video_path=local_video_path,
                 process_cb=process_cb, download_cb=_cb_for(quality),
                 url_cb=(None if url_cb is None else
                         (lambda u, _q=quality: url_cb(_q, u))),

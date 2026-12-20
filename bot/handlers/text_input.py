@@ -21,6 +21,7 @@ _URL_RE = re.compile(r"https?://\S+", re.I)
     "mediainfo", "extract", "extractsub", "extractaudio", "convertsub",
     "presets", "settings", "queue", "status", "cancel", "history",
     "grant", "revoke", "subs", "subscriptions", "access", "myaccess",
+    "watermark", "cloud_watermark", "ccompress",
 ]), group=2)
 async def on_text(_: Client, message: Message) -> None:
     rt = get_runtime()

@@ -110,7 +110,8 @@ def _progress(job: dict) -> tuple[float, str]:
     finished = sum(1 for t in tasks if str(t.get("status")).lower() == "finished")
     pct = min(95.0, finished / len(tasks) * 100.0) if tasks else 0.0
     running = next((t.get("name") for t in tasks if str(t.get("status")).lower() == "processing"), None)
-    label = {"import-video": "Import", "convert": "Compression", "export": "Export"}.get(running or "", "CloudConvert")
+    label = {"import-video": "Import", "convert": "Compression", "export": "Export",
+             "watermark": "Watermark", "import-logo": "Import"}.get(running or "", "CloudConvert")
     return pct, f"{label} · {pct:.0f}%"
 
 
@@ -235,3 +236,122 @@ async def compress_with_fallback(
             log.warning("Compression via %s failed: %s", name, exc)
             last_exc = exc
     raise RuntimeError(f"Toutes les compressions cloud ont échoué: {last_exc}")
+
+
+# ── Watermark in the cloud (CloudConvert "watermark" operation) ──────────
+_CC_POSITION = {
+    "tr": ("top", "right"), "tl": ("top", "left"),
+    "br": ("bottom", "right"), "bl": ("bottom", "left"),
+    "c": ("center", "center"),
+}
+
+
+def build_watermark_payload(*, source_task: dict, output_filename: str,
+                            text: str = "", image_b64: str = "",
+                            image_name: str = "logo.png", position: str = "tr",
+                            opacity: float = 0.6, font_size: int = 36) -> dict:
+    """Job payload: import → watermark → export. Text is used when given,
+    otherwise the logo image (sent inline as base64)."""
+    vert, horiz = _CC_POSITION.get(position, _CC_POSITION["tr"])
+    wm: dict = {
+        "operation": "watermark", "input": "import-video",
+        "filename": os.path.basename(output_filename),
+        "layer": "above",
+        "position_vertical": vert, "position_horizontal": horiz,
+        "margin_vertical": 20, "margin_horizontal": 20,
+        "opacity": max(5, min(100, int(round(opacity * 100)))),
+    }
+    tasks: dict = {"import-video": source_task}
+    if text:
+        wm["text"] = text
+        wm["font_size"] = max(8, int(font_size))
+        wm["font_color"] = "#FFFFFF"
+    elif image_b64:
+        tasks["import-logo"] = {"operation": "import/base64",
+                                "file": image_b64, "filename": image_name}
+        wm["image"] = "import-logo"
+    else:
+        raise RuntimeError("Aucun watermark configuré (texte ou logo).")
+    tasks["watermark"] = wm
+    tasks["export"] = {"operation": "export/url", "input": "watermark"}
+    return {"tasks": tasks}
+
+
+def _task(job: dict, name: str) -> dict:
+    return next((t for t in job.get("tasks") or [] if t.get("name") == name), {})
+
+
+async def _run_watermark_job(api_key: str, payload: dict, out_path: str, *,
+                             upload_path: str = "",
+                             process_cb: ProgressCB = None,
+                             download_cb: ProgressCB = None) -> str:
+    from bot.services.freeconvert import _upload_file
+
+    job = await _post_job(api_key, payload)
+    job_id = job.get("id", "?")
+    try:
+        if upload_path:
+            form = None
+            for _ in range(30):
+                form = ((_task(job, "import-video").get("result") or {}).get("form"))
+                if form:
+                    break
+                await asyncio.sleep(1)
+                job = await _job_status(api_key, job_id)
+            if not form:
+                raise RuntimeError("CloudConvert n'a pas renvoyé de formulaire d'upload.")
+            await _upload_file(form["url"], form.get("parameters") or {}, upload_path)
+        job = await _wait_for_job(api_key, job_id, process_cb)
+    except BaseException:
+        await _delete_job(api_key, job_id)
+        raise
+    url = _export_url(job)
+    if not url:
+        raise RuntimeError("CloudConvert a terminé sans URL d'export.")
+    return await _download_file(url, out_path, download_cb)
+
+
+def _logo_b64(path: str) -> str:
+    import base64
+    try:
+        with open(path, "rb") as fh:
+            return base64.b64encode(fh.read()).decode()
+    except OSError:
+        return ""
+
+
+async def watermark_cloud(
+    api_keys: str,
+    *,
+    dest_dir: str,
+    source_name: str,
+    video_url: str = "",
+    local_path: str = "",
+    text: str = "",
+    image_path: str = "",
+    position: str = "tr",
+    opacity: float = 0.6,
+    font_size: int = 36,
+    process_cb: ProgressCB = None,
+    download_cb: ProgressCB = None,
+) -> str:
+    """Burn a watermark into a video on CloudConvert's servers and download
+    the result. Give either `video_url` (direct link, nothing is uploaded from
+    here) or `local_path` (uploaded to CloudConvert). Returns the local path.
+    """
+    if bool(video_url) == bool(local_path):
+        raise ValueError("Give exactly one of video_url / local_path.")
+    api_key = await pick_working_key(parse_api_keys(api_keys))
+    clean = os.path.basename(unquote(source_name)) or "video.mp4"
+    out_name = clean if "." in clean else clean + ".mp4"
+    out_path = os.path.join(dest_dir, "wm_" + out_name)
+    source = ({"operation": "import/url", "url": video_url} if video_url
+              else {"operation": "import/upload"})
+    payload = build_watermark_payload(
+        source_task=source, output_filename=out_name, text=text,
+        image_b64=("" if text else _logo_b64(image_path)),
+        image_name=os.path.basename(image_path) or "logo.png",
+        position=position, opacity=opacity, font_size=font_size)
+    return await _run_watermark_job(
+        api_key, payload, out_path, upload_path=local_path,
+        process_cb=process_cb, download_cb=download_cb)

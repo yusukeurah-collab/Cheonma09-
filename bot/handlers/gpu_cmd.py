@@ -29,7 +29,7 @@ async def gpu_cmd(client: Client, message: Message) -> None:
                  else "🎮 GPU : aucun visible")
     if st.nvenc_ok:
         lines += ["⚡ NVENC : ✅ utilisable",
-                  "➡️ <code>/mp4</code> et <code>/watermark</code> encodent avec le GPU "
+                  "➡️ <code>/watermark</code> et <code>/cloud_watermark</code> (repli local) encodent avec le GPU "
                   "(repli automatique sur le CPU en cas de souci)."]
     else:
         lines += [f"⚡ NVENC : ❌ {st.reason}",
@@ -39,8 +39,8 @@ async def gpu_cmd(client: Client, message: Message) -> None:
                          "d'exécution → GPU, puis relance le launcher.")
         else:
             lines.append("\nRelance le launcher : il tente d'installer la bibliothèque "
-                         "NVENC. En attendant, réduis le travail du CPU avec "
-                         "<code>/mp4 magnet… 720</code>.")
+                         "NVENC. En attendant, l'encodage reste sur le CPU "
+                         "(x264 rapide).")
     lines += ["", f"🎞️ FFmpeg {ver}"]
     try:
         await wait.edit_text("\n".join(lines), parse_mode=enums.ParseMode.HTML)

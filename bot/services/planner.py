@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from bot.services.audio_pick import should_filter
 from bot.services.encoding import (
     EncodePlan,
     calc_video_bitrate_kbps,
@@ -84,16 +85,26 @@ def plan_from_options(
         )
 
     # ── Audio ───────────────────────────────────────────────────────────
+    # An explicit pick (wizard) wins. Otherwise, a file with several voices
+    # automatically keeps the French one only (the encode maps a single audio
+    # track, so this costs nothing).
+    if options.get("audio_stream") is not None:
+        plan.audio_stream = int(options["audio_stream"])
+    else:
+        fr = should_filter(media.audio)
+        if fr is not None:
+            plan.audio_stream = fr
+            warnings.append("🇫🇷 Piste audio française sélectionnée automatiquement.")
+    sel = plan.audio_stream or 0
     audio = str(options.get("audio", default_audio))
     if audio == "copy":
         plan.audio_codec = "copy"
-        probed = media.audio[0].bitrate // 1000 if media.audio else 0
+        probed = (media.audio[sel].bitrate // 1000
+                  if media.audio and sel < len(media.audio) else 0)
         plan.audio_bitrate_kbps = probed or 128
     else:
         plan.audio_codec = "libopus" if audio == "opus" else "aac"
         plan.audio_bitrate_kbps = int(options.get("audio_bitrate", 128))
-    if options.get("audio_stream") is not None:
-        plan.audio_stream = int(options["audio_stream"])
 
     # ── Rate control ────────────────────────────────────────────────────
     quality = str(options.get("quality", "bal"))
