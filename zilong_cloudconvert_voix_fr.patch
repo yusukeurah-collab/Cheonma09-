@@ -1,0 +1,359 @@
+diff --git a/bot/jobs/fc_pipeline.py b/bot/jobs/fc_pipeline.py
+index ad1763a..200c45b 100644
+--- a/bot/jobs/fc_pipeline.py
++++ b/bot/jobs/fc_pipeline.py
+@@ -197,13 +197,21 @@ async def _resolve_subtitle(rt: Runtime, job: Job, video_url: str,
+ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+                                media: MediaInfo | None, work: Path,
+                                token: CancelToken, reporter: ProgressReporter,
+-                               style: str) -> tuple[str, MediaInfo | None]:
+-    """Several voices in the source and one of them French → a local copy with
+-    ONLY the French audio (stream copy, no re-encode) that FreeConvert will
+-    import by upload instead of by URL. Returns (path, media); path is ""
+-    when nothing has to be done or when anything goes wrong — the job then
+-    carries on with the plain URL import, exactly as before.
++                               style: str, cleanups: list | None = None,
++                               ) -> tuple[str, str, MediaInfo | None]:
++    """Several voices in the source and one of them French → a copy that has
++    ONLY the French audio (stream copy, no re-encode).
++
++    Returns (local_path, remote_url, media):
++      * remote_url set — the copy was made ON CLOUDCONVERT (nothing touches
++        this server's disk); FreeConvert imports that temporary URL;
++      * local_path set — CloudConvert unavailable/failed: the copy was made
++        here and FreeConvert gets it by upload;
++      * both empty — nothing to do (single voice, no French track, or any
++        failure): plain URL import, exactly as before.
+     """
++    import os
++    from bot.services import cloudconvert
+     from bot.services.download import DownloadError, download_url
+ 
+     cfg = rt.config
+@@ -214,13 +222,44 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+         except ProbeError as exc:
+             log.info("Job %s: audio probe failed (%s) — plain URL import",
+                      job.id, exc)
+-            return "", None
++            return "", "", None
+     fr = should_filter(media.audio)
+     if fr is None:
+-        return "", media
++        return "", "", media
++
++    # ── 1. On CloudConvert ──────────────────────────────────────────────
++    cc_keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
++    if cc_keys:
++        cc_started = time.monotonic()
++
++        async def _cc_progress(pct: float, detail: str) -> None:
++            await reporter.update(
++                "🇫🇷 <b>VOIX FRANÇAISE · CLOUDCONVERT</b>\n" + panels.SEP + "\n"
++                f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
++                f"{panels.bar(pct, style)}  <b>{pct:.0f}%</b>\n"
++                f"⚙️ {detail}\n⏱ {int(time.monotonic() - cc_started)}s",
++                reply_markup=keyboards.cancel_only(job.id))
++
++        try:
++            copy = await _cancellable(
++                cloudconvert.keep_audio_cloud(
++                    cc_keys, video_url=video_url, source_name=job.input_name,
++                    audio_index=fr, process_cb=_cc_progress),
++                token)
++        except Exception as exc:  # noqa: BLE001 — cancellation passes through
++            log.warning("Job %s: CloudConvert French-audio step failed (%s) — "
++                        "local fallback", job.id, exc)
++        else:
++            if cleanups is not None:
++                cleanups.append(copy.delete)
++            log.info("Job %s: French audio (track %d) isolated on CloudConvert",
++                     job.id, fr)
++            return "", copy.url, media
++
++    # ── 2. Fallback: done here, uploaded to FreeConvert ─────────────────
+     if free_disk_bytes(cfg.work_dir) < (media.size or 0) * 2.5 + 1024**3:
+         log.warning("Job %s: not enough disk to isolate the French audio", job.id)
+-        return "", media
++        return "", "", media
+ 
+     suffix = Path(job.input_name).suffix.lower() or ".mkv"
+     src = work / "input" / f"src{suffix}"
+@@ -259,9 +298,10 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+         src.unlink(missing_ok=True)
+     if not ok:
+         out.unlink(missing_ok=True)
+-        return "", media
+-    log.info("Job %s: French audio isolated (track %d) → %s", job.id, fr, out.name)
+-    return str(out), media
++        return "", "", media
++    log.info("Job %s: French audio isolated locally (track %d) → %s",
++             job.id, fr, out.name)
++    return str(out), "", media
+ 
+ 
+ async def _ask_for_subtitle(rt: Runtime, job: Job, reporter: ProgressReporter,
+@@ -304,6 +344,22 @@ async def _cancellable(coro, token: CancelToken):
+ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+                      reporter: ProgressReporter, started: float,
+                      settings: dict | None, style: str) -> None:
++    cleanups: list = []         # e.g. delete the CloudConvert voice-FR copy
++    try:
++        await _run_fc_job(rt, job, token, reporter, started, settings, style,
++                          cleanups)
++    finally:
++        for fn in cleanups:
++            try:
++                await fn()
++            except Exception as exc:  # noqa: BLE001 — best effort
++                log.warning("Job %s: cleanup failed: %s", job.id, exc)
++
++
++async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
++                      reporter: ProgressReporter, started: float,
++                      settings: dict | None, style: str,
++                      cleanups: list) -> None:
+     from bot.jobs.worker import _maybe_delete_seedr_folder
+     from bot.services.cleanup import cleanup_job_dir
+ 
+@@ -354,8 +410,8 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+     token.raise_if_cancelled()
+ 
+     # Several voices → send FreeConvert a copy that has only the French one.
+-    fr_local, media = await _french_audio_source(
+-        rt, job, video_url, media, work, token, reporter, style)
++    fr_local, fr_remote, media = await _french_audio_source(
++        rt, job, video_url, media, work, token, reporter, style, cleanups)
+     if fr_local:
+         await reporter.update(
+             "☁️ <b>FREECONVERT</b>\n" + panels.SEP + "\n"
+@@ -363,7 +419,7 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+             f"🎯 <i>{settings_line}</i>\n\n"
+             "📤 Envoi de la version voix française…",
+             reply_markup=keyboards.cancel_only(job.id), force=True)
+-    fc_video_url = "" if fr_local else video_url
++    fc_video_url = fr_remote or ("" if fr_local else video_url)
+     token.raise_if_cancelled()
+ 
+     # Source size: from the probe we just made, else the link-intake probe.
+diff --git a/bot/services/cloudconvert.py b/bot/services/cloudconvert.py
+index c6bafde..3b47969 100644
+--- a/bot/services/cloudconvert.py
++++ b/bot/services/cloudconvert.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ import asyncio
+ import logging
+ import os
++import re
+ import time
+ from typing import Awaitable, Callable, Optional
+ from urllib.parse import unquote
+@@ -111,7 +112,8 @@ def _progress(job: dict) -> tuple[float, str]:
+     pct = min(95.0, finished / len(tasks) * 100.0) if tasks else 0.0
+     running = next((t.get("name") for t in tasks if str(t.get("status")).lower() == "processing"), None)
+     label = {"import-video": "Import", "convert": "Compression", "export": "Export",
+-             "watermark": "Watermark", "import-logo": "Import"}.get(running or "", "CloudConvert")
++             "watermark": "Watermark", "import-logo": "Import",
++             "keep-audio": "Voix FR"}.get(running or "", "CloudConvert")
+     return pct, f"{label} · {pct:.0f}%"
+ 
+ 
+@@ -355,3 +357,61 @@ async def watermark_cloud(
+     return await _run_watermark_job(
+         api_key, payload, out_path, upload_path=local_path,
+         process_cb=process_cb, download_cb=download_cb)
++
++
++# ── Keep ONE audio track (the French one) on CloudConvert ───────────────
++def _safe_ext(name: str) -> str:
++    ext = os.path.splitext(unquote(name or ""))[1].lstrip(".").lower()
++    return ext if re.fullmatch(r"[a-z0-9]{2,5}", ext) else "mkv"
++
++
++def build_keep_audio_payload(*, video_url: str, source_name: str,
++                             audio_index: int) -> dict:
++    """import/url → ffmpeg `command` (stream copy, video + ONE audio track) →
++    export/url. Fixed file names (in.<ext>/out.<ext>) so odd characters in the
++    real name can never break the ffmpeg command line."""
++    ext = _safe_ext(source_name)
++    args = (f"-hide_banner -y -i /input/import-video/in.{ext} "
++            f"-map 0:v? -map 0:a:{int(audio_index)} -c copy -map_chapters 0 "
++            f"/output/out.{ext}")
++    return {"tasks": {
++        "import-video": {"operation": "import/url", "url": video_url,
++                         "filename": f"in.{ext}"},
++        "keep-audio": {"operation": "command", "input": "import-video",
++                       "engine": "ffmpeg", "command": "ffmpeg",
++                       "arguments": args},
++        "export": {"operation": "export/url", "input": "keep-audio"},
++    }}
++
++
++class CloudAudioCopy:
++    """A video on CloudConvert's servers that has only the chosen audio track.
++    `url` can be imported by FreeConvert; `delete()` removes the job."""
++
++    def __init__(self, url: str, api_key: str, job_id: str) -> None:
++        self.url, self._key, self._job_id = url, api_key, job_id
++
++    async def delete(self) -> None:
++        await _delete_job(self._key, self._job_id)
++
++
++async def keep_audio_cloud(api_keys: str, *, video_url: str, source_name: str,
++                           audio_index: int,
++                           process_cb: ProgressCB = None) -> CloudAudioCopy:
++    """Nothing is downloaded here: CloudConvert fetches `video_url`, copies the
++    video + the audio track number `audio_index` (stream copy, no re-encode)
++    and hands back a temporary URL of the result."""
++    api_key = await pick_working_key(parse_api_keys(api_keys))
++    job = await _post_job(api_key, build_keep_audio_payload(
++        video_url=video_url, source_name=source_name, audio_index=audio_index))
++    job_id = job.get("id", "?")
++    try:
++        job = await _wait_for_job(api_key, job_id, process_cb)
++    except BaseException:
++        await _delete_job(api_key, job_id)
++        raise
++    url = _export_url(job)
++    if not url:
++        await _delete_job(api_key, job_id)
++        raise RuntimeError("CloudConvert a terminé sans URL d'export.")
++    return CloudAudioCopy(url, api_key, job_id)
+diff --git a/tests/test_audio_pick.py b/tests/test_audio_pick.py
+index 8b4d812..dc317ff 100644
+--- a/tests/test_audio_pick.py
++++ b/tests/test_audio_pick.py
+@@ -218,8 +218,10 @@ def test_fc_pipeline_isolates_french_audio(monkeypatch, tmp_path):
+     job = SimpleNamespace(id="j1", input_name="Show.S01E01.mkv")
+     work = tmp_path / "w"
+     work.mkdir()
+-    path, got = asyncio.run(fc_pipeline._french_audio_source(
++    monkeypatch.delenv("CLOUDCONVERT_API_KEYS", raising=False)   # local fallback
++    path, remote, got = asyncio.run(fc_pipeline._french_audio_source(
+         rt, job, "https://x/v.mkv", media, work, Tok(), Reporter(), "A"))
++    assert remote == ""
+     assert got is media and path.endswith("fr.mkv") and os.path.getsize(path) > 0
+     langs = subprocess.run(
+         ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+@@ -230,6 +232,119 @@ def test_fc_pipeline_isolates_french_audio(monkeypatch, tmp_path):
+ 
+     # single voice → nothing to do, plain URL import
+     single = make_media()
+-    path2, _ = asyncio.run(fc_pipeline._french_audio_source(
++    path2, remote2, _ = asyncio.run(fc_pipeline._french_audio_source(
+         rt, job, "https://x/v.mkv", single, work, Tok(), Reporter(), "A"))
+-    assert path2 == ""
++    assert path2 == "" and remote2 == ""
++
++
++# ── French audio kept ON CloudConvert ───────────────────────────────────
++def test_keep_audio_payload_is_an_ffmpeg_stream_copy():
++    from bot.services.cloudconvert import build_keep_audio_payload
++    p = build_keep_audio_payload(video_url="https://x/a b.mkv",
++                                 source_name="Épisode (1).MKV", audio_index=2)
++    t = p["tasks"]
++    assert t["import-video"] == {"operation": "import/url",
++                                 "url": "https://x/a b.mkv", "filename": "in.mkv"}
++    cmd = t["keep-audio"]
++    assert cmd["operation"] == "command" and cmd["engine"] == "ffmpeg"
++    assert "-map 0:a:2" in cmd["arguments"] and "-c copy" in cmd["arguments"]
++    assert "/input/import-video/in.mkv" in cmd["arguments"]
++    assert "/output/out.mkv" in cmd["arguments"]
++    assert t["export"] == {"operation": "export/url", "input": "keep-audio"}
++    # odd or missing extension never reaches the command line
++    weird = build_keep_audio_payload(video_url="u", source_name="x.m p4;rm",
++                                     audio_index=0)
++    assert "in.mkv" in weird["tasks"]["keep-audio"]["arguments"]
++
++
++def _fc_env(tmp_path):
++    from types import SimpleNamespace
++
++    class Reporter:
++        async def update(self, *a, **k):
++            pass
++
++    class Tok:
++        cancelled = False
++
++        def raise_if_cancelled(self):
++            pass
++
++    cfg = SimpleNamespace(work_dir=tmp_path, ffmpeg_path="ffmpeg",
++                          ffprobe_path="ffprobe", max_input_size=10**9)
++    return (SimpleNamespace(config=cfg),
++            SimpleNamespace(id="j1", input_name="Show.S01E01.mkv"),
++            Tok(), Reporter())
++
++
++def test_fc_pipeline_uses_cloudconvert_for_french_audio(monkeypatch, tmp_path):
++    from bot.jobs import fc_pipeline
++    from bot.services import cloudconvert as cc
++
++    deleted = []
++
++    class Copy:
++        url = "https://cc.example/out.mkv"
++
++        async def delete(self):
++            deleted.append(True)
++
++    seen = {}
++
++    async def fake_keep(keys, **kw):
++        seen.update(keys=keys, **{k: v for k, v in kw.items() if k != "process_cb"})
++        return Copy()
++
++    async def no_local(*a, **k):                     # must not be reached
++        raise AssertionError("local download must not run")
++
++    import bot.services.download as dl
++    monkeypatch.setattr(cc, "keep_audio_cloud", fake_keep)
++    monkeypatch.setattr(dl, "download_url", no_local)
++    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "k1,k2")
++    rt, job, tok, rep = _fc_env(tmp_path)
++    media = _multi_media(aud("jpn", i=1), aud("fre", i=2))
++    cleanups: list = []
++    local, remote, got = asyncio.run(fc_pipeline._french_audio_source(
++        rt, job, "https://seedr/v.mkv", media, tmp_path, tok, rep, "A", cleanups))
++    assert (local, remote) == ("", "https://cc.example/out.mkv")
++    assert got is media
++    assert seen["audio_index"] == 1 and seen["video_url"] == "https://seedr/v.mkv"
++    assert seen["keys"] == "k1,k2"
++    assert len(cleanups) == 1
++    asyncio.run(cleanups[0]())
++    assert deleted == [True]
++
++
++@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg missing")
++def test_fc_pipeline_falls_back_to_local_when_cloudconvert_fails(monkeypatch, tmp_path):
++    from bot.jobs import fc_pipeline
++    from bot.services import cloudconvert as cc
++    import bot.services.download as dl
++
++    src_mkv = str(tmp_path / "remote.mkv")
++    subprocess.run(
++        ["ffmpeg", "-v", "error", "-y",
++         "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10",
++         "-f", "lavfi", "-i", "sine=d=1:f=440",
++         "-f", "lavfi", "-i", "sine=d=1:f=880",
++         "-map", "0:v", "-map", "1:a", "-map", "2:a",
++         "-c:v", "libx264", "-c:a", "aac", src_mkv], check=True)
++
++    async def broken(*a, **k):
++        raise RuntimeError("credits exhausted")
++
++    async def fake_download(url, dest, **kw):
++        shutil.copy(src_mkv, dest)
++
++    monkeypatch.setattr(cc, "keep_audio_cloud", broken)
++    monkeypatch.setattr(dl, "download_url", fake_download)
++    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "k1")
++    rt, job, tok, rep = _fc_env(tmp_path)
++    media = _multi_media(aud("jpn", i=1), aud("fre", i=2))
++    media.size = 1000
++    work = tmp_path / "w"
++    work.mkdir()
++    local, remote, _ = asyncio.run(fc_pipeline._french_audio_source(
++        rt, job, "https://seedr/v.mkv", media, work, tok, rep, "A", []))
++    assert remote == "" and local.endswith("fr.mkv") and os.path.getsize(local) > 0
