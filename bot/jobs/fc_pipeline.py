@@ -197,13 +197,21 @@ async def _resolve_subtitle(rt: Runtime, job: Job, video_url: str,
 async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
                                media: MediaInfo | None, work: Path,
                                token: CancelToken, reporter: ProgressReporter,
-                               style: str) -> tuple[str, MediaInfo | None]:
-    """Several voices in the source and one of them French → a local copy with
-    ONLY the French audio (stream copy, no re-encode) that FreeConvert will
-    import by upload instead of by URL. Returns (path, media); path is ""
-    when nothing has to be done or when anything goes wrong — the job then
-    carries on with the plain URL import, exactly as before.
+                               style: str, cleanups: list | None = None,
+                               ) -> tuple[str, str, MediaInfo | None]:
+    """Several voices in the source and one of them French → a copy that has
+    ONLY the French audio (stream copy, no re-encode).
+
+    Returns (local_path, remote_url, media):
+      * remote_url set — the copy was made ON CLOUDCONVERT (nothing touches
+        this server's disk); FreeConvert imports that temporary URL;
+      * local_path set — CloudConvert unavailable/failed: the copy was made
+        here and FreeConvert gets it by upload;
+      * both empty — nothing to do (single voice, no French track, or any
+        failure): plain URL import, exactly as before.
     """
+    import os
+    from bot.services import cloudconvert
     from bot.services.download import DownloadError, download_url
 
     cfg = rt.config
@@ -214,13 +222,44 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
         except ProbeError as exc:
             log.info("Job %s: audio probe failed (%s) — plain URL import",
                      job.id, exc)
-            return "", None
+            return "", "", None
     fr = should_filter(media.audio)
     if fr is None:
-        return "", media
+        return "", "", media
+
+    # ── 1. On CloudConvert ──────────────────────────────────────────────
+    cc_keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
+    if cc_keys:
+        cc_started = time.monotonic()
+
+        async def _cc_progress(pct: float, detail: str) -> None:
+            await reporter.update(
+                "🇫🇷 <b>VOIX FRANÇAISE · CLOUDCONVERT</b>\n" + panels.SEP + "\n"
+                f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
+                f"{panels.bar(pct, style)}  <b>{pct:.0f}%</b>\n"
+                f"⚙️ {detail}\n⏱ {int(time.monotonic() - cc_started)}s",
+                reply_markup=keyboards.cancel_only(job.id))
+
+        try:
+            copy = await _cancellable(
+                cloudconvert.keep_audio_cloud(
+                    cc_keys, video_url=video_url, source_name=job.input_name,
+                    audio_index=fr, process_cb=_cc_progress),
+                token)
+        except Exception as exc:  # noqa: BLE001 — cancellation passes through
+            log.warning("Job %s: CloudConvert French-audio step failed (%s) — "
+                        "local fallback", job.id, exc)
+        else:
+            if cleanups is not None:
+                cleanups.append(copy.delete)
+            log.info("Job %s: French audio (track %d) isolated on CloudConvert",
+                     job.id, fr)
+            return "", copy.url, media
+
+    # ── 2. Fallback: done here, uploaded to FreeConvert ─────────────────
     if free_disk_bytes(cfg.work_dir) < (media.size or 0) * 2.5 + 1024**3:
         log.warning("Job %s: not enough disk to isolate the French audio", job.id)
-        return "", media
+        return "", "", media
 
     suffix = Path(job.input_name).suffix.lower() or ".mkv"
     src = work / "input" / f"src{suffix}"
@@ -259,9 +298,10 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
         src.unlink(missing_ok=True)
     if not ok:
         out.unlink(missing_ok=True)
-        return "", media
-    log.info("Job %s: French audio isolated (track %d) → %s", job.id, fr, out.name)
-    return str(out), media
+        return "", "", media
+    log.info("Job %s: French audio isolated locally (track %d) → %s",
+             job.id, fr, out.name)
+    return str(out), "", media
 
 
 async def _ask_for_subtitle(rt: Runtime, job: Job, reporter: ProgressReporter,
@@ -304,6 +344,22 @@ async def _cancellable(coro, token: CancelToken):
 async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
                      reporter: ProgressReporter, started: float,
                      settings: dict | None, style: str) -> None:
+    cleanups: list = []         # e.g. delete the CloudConvert voice-FR copy
+    try:
+        await _run_fc_job(rt, job, token, reporter, started, settings, style,
+                          cleanups)
+    finally:
+        for fn in cleanups:
+            try:
+                await fn()
+            except Exception as exc:  # noqa: BLE001 — best effort
+                log.warning("Job %s: cleanup failed: %s", job.id, exc)
+
+
+async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+                      reporter: ProgressReporter, started: float,
+                      settings: dict | None, style: str,
+                      cleanups: list) -> None:
     from bot.jobs.worker import _maybe_delete_seedr_folder
     from bot.services.cleanup import cleanup_job_dir
 
@@ -354,8 +410,8 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     token.raise_if_cancelled()
 
     # Several voices → send FreeConvert a copy that has only the French one.
-    fr_local, media = await _french_audio_source(
-        rt, job, video_url, media, work, token, reporter, style)
+    fr_local, fr_remote, media = await _french_audio_source(
+        rt, job, video_url, media, work, token, reporter, style, cleanups)
     if fr_local:
         await reporter.update(
             "☁️ <b>FREECONVERT</b>\n" + panels.SEP + "\n"
@@ -363,7 +419,7 @@ async def run_fc_job(rt: Runtime, job: Job, token: CancelToken,
             f"🎯 <i>{settings_line}</i>\n\n"
             "📤 Envoi de la version voix française…",
             reply_markup=keyboards.cancel_only(job.id), force=True)
-    fc_video_url = "" if fr_local else video_url
+    fc_video_url = fr_remote or ("" if fr_local else video_url)
     token.raise_if_cancelled()
 
     # Source size: from the probe we just made, else the link-intake probe.

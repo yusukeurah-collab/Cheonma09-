@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Awaitable, Callable, Optional
 from urllib.parse import unquote
@@ -111,7 +112,8 @@ def _progress(job: dict) -> tuple[float, str]:
     pct = min(95.0, finished / len(tasks) * 100.0) if tasks else 0.0
     running = next((t.get("name") for t in tasks if str(t.get("status")).lower() == "processing"), None)
     label = {"import-video": "Import", "convert": "Compression", "export": "Export",
-             "watermark": "Watermark", "import-logo": "Import"}.get(running or "", "CloudConvert")
+             "watermark": "Watermark", "import-logo": "Import",
+             "keep-audio": "Voix FR"}.get(running or "", "CloudConvert")
     return pct, f"{label} · {pct:.0f}%"
 
 
@@ -355,3 +357,61 @@ async def watermark_cloud(
     return await _run_watermark_job(
         api_key, payload, out_path, upload_path=local_path,
         process_cb=process_cb, download_cb=download_cb)
+
+
+# ── Keep ONE audio track (the French one) on CloudConvert ───────────────
+def _safe_ext(name: str) -> str:
+    ext = os.path.splitext(unquote(name or ""))[1].lstrip(".").lower()
+    return ext if re.fullmatch(r"[a-z0-9]{2,5}", ext) else "mkv"
+
+
+def build_keep_audio_payload(*, video_url: str, source_name: str,
+                             audio_index: int) -> dict:
+    """import/url → ffmpeg `command` (stream copy, video + ONE audio track) →
+    export/url. Fixed file names (in.<ext>/out.<ext>) so odd characters in the
+    real name can never break the ffmpeg command line."""
+    ext = _safe_ext(source_name)
+    args = (f"-hide_banner -y -i /input/import-video/in.{ext} "
+            f"-map 0:v? -map 0:a:{int(audio_index)} -c copy -map_chapters 0 "
+            f"/output/out.{ext}")
+    return {"tasks": {
+        "import-video": {"operation": "import/url", "url": video_url,
+                         "filename": f"in.{ext}"},
+        "keep-audio": {"operation": "command", "input": "import-video",
+                       "engine": "ffmpeg", "command": "ffmpeg",
+                       "arguments": args},
+        "export": {"operation": "export/url", "input": "keep-audio"},
+    }}
+
+
+class CloudAudioCopy:
+    """A video on CloudConvert's servers that has only the chosen audio track.
+    `url` can be imported by FreeConvert; `delete()` removes the job."""
+
+    def __init__(self, url: str, api_key: str, job_id: str) -> None:
+        self.url, self._key, self._job_id = url, api_key, job_id
+
+    async def delete(self) -> None:
+        await _delete_job(self._key, self._job_id)
+
+
+async def keep_audio_cloud(api_keys: str, *, video_url: str, source_name: str,
+                           audio_index: int,
+                           process_cb: ProgressCB = None) -> CloudAudioCopy:
+    """Nothing is downloaded here: CloudConvert fetches `video_url`, copies the
+    video + the audio track number `audio_index` (stream copy, no re-encode)
+    and hands back a temporary URL of the result."""
+    api_key = await pick_working_key(parse_api_keys(api_keys))
+    job = await _post_job(api_key, build_keep_audio_payload(
+        video_url=video_url, source_name=source_name, audio_index=audio_index))
+    job_id = job.get("id", "?")
+    try:
+        job = await _wait_for_job(api_key, job_id, process_cb)
+    except BaseException:
+        await _delete_job(api_key, job_id)
+        raise
+    url = _export_url(job)
+    if not url:
+        await _delete_job(api_key, job_id)
+        raise RuntimeError("CloudConvert a terminé sans URL d'export.")
+    return CloudAudioCopy(url, api_key, job_id)

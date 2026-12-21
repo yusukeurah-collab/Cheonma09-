@@ -218,8 +218,10 @@ def test_fc_pipeline_isolates_french_audio(monkeypatch, tmp_path):
     job = SimpleNamespace(id="j1", input_name="Show.S01E01.mkv")
     work = tmp_path / "w"
     work.mkdir()
-    path, got = asyncio.run(fc_pipeline._french_audio_source(
+    monkeypatch.delenv("CLOUDCONVERT_API_KEYS", raising=False)   # local fallback
+    path, remote, got = asyncio.run(fc_pipeline._french_audio_source(
         rt, job, "https://x/v.mkv", media, work, Tok(), Reporter(), "A"))
+    assert remote == ""
     assert got is media and path.endswith("fr.mkv") and os.path.getsize(path) > 0
     langs = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
@@ -230,6 +232,119 @@ def test_fc_pipeline_isolates_french_audio(monkeypatch, tmp_path):
 
     # single voice → nothing to do, plain URL import
     single = make_media()
-    path2, _ = asyncio.run(fc_pipeline._french_audio_source(
+    path2, remote2, _ = asyncio.run(fc_pipeline._french_audio_source(
         rt, job, "https://x/v.mkv", single, work, Tok(), Reporter(), "A"))
-    assert path2 == ""
+    assert path2 == "" and remote2 == ""
+
+
+# ── French audio kept ON CloudConvert ───────────────────────────────────
+def test_keep_audio_payload_is_an_ffmpeg_stream_copy():
+    from bot.services.cloudconvert import build_keep_audio_payload
+    p = build_keep_audio_payload(video_url="https://x/a b.mkv",
+                                 source_name="Épisode (1).MKV", audio_index=2)
+    t = p["tasks"]
+    assert t["import-video"] == {"operation": "import/url",
+                                 "url": "https://x/a b.mkv", "filename": "in.mkv"}
+    cmd = t["keep-audio"]
+    assert cmd["operation"] == "command" and cmd["engine"] == "ffmpeg"
+    assert "-map 0:a:2" in cmd["arguments"] and "-c copy" in cmd["arguments"]
+    assert "/input/import-video/in.mkv" in cmd["arguments"]
+    assert "/output/out.mkv" in cmd["arguments"]
+    assert t["export"] == {"operation": "export/url", "input": "keep-audio"}
+    # odd or missing extension never reaches the command line
+    weird = build_keep_audio_payload(video_url="u", source_name="x.m p4;rm",
+                                     audio_index=0)
+    assert "in.mkv" in weird["tasks"]["keep-audio"]["arguments"]
+
+
+def _fc_env(tmp_path):
+    from types import SimpleNamespace
+
+    class Reporter:
+        async def update(self, *a, **k):
+            pass
+
+    class Tok:
+        cancelled = False
+
+        def raise_if_cancelled(self):
+            pass
+
+    cfg = SimpleNamespace(work_dir=tmp_path, ffmpeg_path="ffmpeg",
+                          ffprobe_path="ffprobe", max_input_size=10**9)
+    return (SimpleNamespace(config=cfg),
+            SimpleNamespace(id="j1", input_name="Show.S01E01.mkv"),
+            Tok(), Reporter())
+
+
+def test_fc_pipeline_uses_cloudconvert_for_french_audio(monkeypatch, tmp_path):
+    from bot.jobs import fc_pipeline
+    from bot.services import cloudconvert as cc
+
+    deleted = []
+
+    class Copy:
+        url = "https://cc.example/out.mkv"
+
+        async def delete(self):
+            deleted.append(True)
+
+    seen = {}
+
+    async def fake_keep(keys, **kw):
+        seen.update(keys=keys, **{k: v for k, v in kw.items() if k != "process_cb"})
+        return Copy()
+
+    async def no_local(*a, **k):                     # must not be reached
+        raise AssertionError("local download must not run")
+
+    import bot.services.download as dl
+    monkeypatch.setattr(cc, "keep_audio_cloud", fake_keep)
+    monkeypatch.setattr(dl, "download_url", no_local)
+    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "k1,k2")
+    rt, job, tok, rep = _fc_env(tmp_path)
+    media = _multi_media(aud("jpn", i=1), aud("fre", i=2))
+    cleanups: list = []
+    local, remote, got = asyncio.run(fc_pipeline._french_audio_source(
+        rt, job, "https://seedr/v.mkv", media, tmp_path, tok, rep, "A", cleanups))
+    assert (local, remote) == ("", "https://cc.example/out.mkv")
+    assert got is media
+    assert seen["audio_index"] == 1 and seen["video_url"] == "https://seedr/v.mkv"
+    assert seen["keys"] == "k1,k2"
+    assert len(cleanups) == 1
+    asyncio.run(cleanups[0]())
+    assert deleted == [True]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg missing")
+def test_fc_pipeline_falls_back_to_local_when_cloudconvert_fails(monkeypatch, tmp_path):
+    from bot.jobs import fc_pipeline
+    from bot.services import cloudconvert as cc
+    import bot.services.download as dl
+
+    src_mkv = str(tmp_path / "remote.mkv")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=10",
+         "-f", "lavfi", "-i", "sine=d=1:f=440",
+         "-f", "lavfi", "-i", "sine=d=1:f=880",
+         "-map", "0:v", "-map", "1:a", "-map", "2:a",
+         "-c:v", "libx264", "-c:a", "aac", src_mkv], check=True)
+
+    async def broken(*a, **k):
+        raise RuntimeError("credits exhausted")
+
+    async def fake_download(url, dest, **kw):
+        shutil.copy(src_mkv, dest)
+
+    monkeypatch.setattr(cc, "keep_audio_cloud", broken)
+    monkeypatch.setattr(dl, "download_url", fake_download)
+    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "k1")
+    rt, job, tok, rep = _fc_env(tmp_path)
+    media = _multi_media(aud("jpn", i=1), aud("fre", i=2))
+    media.size = 1000
+    work = tmp_path / "w"
+    work.mkdir()
+    local, remote, _ = asyncio.run(fc_pipeline._french_audio_source(
+        rt, job, "https://seedr/v.mkv", media, work, tok, rep, "A", []))
+    assert remote == "" and local.endswith("fr.mkv") and os.path.getsize(local) > 0
