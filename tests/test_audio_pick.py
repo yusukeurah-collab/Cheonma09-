@@ -348,3 +348,114 @@ def test_fc_pipeline_falls_back_to_local_when_cloudconvert_fails(monkeypatch, tm
     local, remote, _ = asyncio.run(fc_pipeline._french_audio_source(
         rt, job, "https://seedr/v.mkv", media, work, tok, rep, "A", []))
     assert remote == "" and local.endswith("fr.mkv") and os.path.getsize(local) > 0
+
+
+# ── No subtitles: French audio kept on CloudConvert, then downloaded ────
+def _worker_env(tmp_path):
+    from types import SimpleNamespace
+
+    class Reporter:
+        async def update(self, *a, **k):
+            pass
+
+    class Tok:
+        cancelled = False
+
+        def raise_if_cancelled(self):
+            pass
+
+    cfg = SimpleNamespace(ffprobe_path="ffprobe", max_input_size=10**9)
+    rt = SimpleNamespace(config=cfg)
+    job = SimpleNamespace(id="j1", input_name="Show.S01E01.mkv")
+    return rt, job, Tok(), Reporter()
+
+
+def test_cloud_french_copy_used_when_no_subtitles(monkeypatch, tmp_path):
+    from bot.jobs import worker
+    from bot.services import cloudconvert as cc
+
+    class Copy:
+        url = "https://cc/out.mkv"
+
+    async def fake_probe(url, **kw):
+        return _multi_media(aud("jpn", i=1), aud("fre", i=2))
+
+    async def fake_keep(keys, **kw):
+        assert kw["audio_index"] == 1 and kw["video_url"] == "https://seedr/v.mkv"
+        return Copy()
+
+    monkeypatch.setattr(worker, "probe_media", fake_probe)
+    monkeypatch.setattr(cc, "keep_audio_cloud", fake_keep)
+    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "k1")
+    rt, job, tok, rep = _worker_env(tmp_path)
+    got = asyncio.run(worker._cloud_french_copy(
+        rt, job, "https://seedr/v.mkv", tok, rep, "A", False))
+    assert isinstance(got, Copy)
+    # subtitles wanted → original streams needed → untouched
+    assert asyncio.run(worker._cloud_french_copy(
+        rt, job, "https://seedr/v.mkv", tok, rep, "A", True)) is None
+    # no key → untouched
+    monkeypatch.delenv("CLOUDCONVERT_API_KEYS")
+    assert asyncio.run(worker._cloud_french_copy(
+        rt, job, "https://seedr/v.mkv", tok, rep, "A", False)) is None
+
+
+def test_cloud_french_copy_skips_single_voice_and_failures(monkeypatch, tmp_path):
+    from bot.jobs import worker
+    from bot.services import cloudconvert as cc
+
+    async def single(url, **kw):
+        return make_media()
+
+    async def multi(url, **kw):
+        return _multi_media(aud("jpn", i=1), aud("fre", i=2))
+
+    async def boom(*a, **k):
+        raise RuntimeError("no credits")
+
+    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "k1")
+    rt, job, tok, rep = _worker_env(tmp_path)
+    monkeypatch.setattr(worker, "probe_media", single)
+    assert asyncio.run(worker._cloud_french_copy(
+        rt, job, "https://x/v.mkv", tok, rep, "A", False)) is None
+    monkeypatch.setattr(worker, "probe_media", multi)
+    monkeypatch.setattr(cc, "keep_audio_cloud", boom)
+    assert asyncio.run(worker._cloud_french_copy(
+        rt, job, "https://x/v.mkv", tok, rep, "A", False)) is None
+
+
+def test_download_uses_copy_url_then_deletes_job(monkeypatch, tmp_path):
+    from bot.jobs import worker
+
+    calls = {}
+
+    class Copy:
+        url = "https://cc/out.mkv"
+
+        async def delete(self):
+            calls["deleted"] = True
+
+    async def fake_copy(*a, **k):
+        return Copy()
+
+    async def fake_dl(url, dest, **kw):
+        calls["url"] = url
+        return dest
+
+    monkeypatch.setattr(worker, "_cloud_french_copy", fake_copy)
+    monkeypatch.setattr(worker, "download_url", fake_dl)
+    rt, job, tok, rep = _worker_env(tmp_path)
+    dest = tmp_path / "input.mkv"
+    got = asyncio.run(worker._download_maybe_french(
+        rt, job, "https://seedr/v.mkv", dest, tok, rep, "A", False, None))
+    assert got == dest
+    assert calls == {"url": "https://cc/out.mkv", "deleted": True}
+
+    # no copy possible → the original URL is downloaded
+    async def none(*a, **k):
+        return None
+    monkeypatch.setattr(worker, "_cloud_french_copy", none)
+    calls.clear()
+    asyncio.run(worker._download_maybe_french(
+        rt, job, "https://seedr/v.mkv", dest, tok, rep, "A", False, None))
+    assert calls == {"url": "https://seedr/v.mkv"}

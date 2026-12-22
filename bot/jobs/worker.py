@@ -389,6 +389,76 @@ _SOURCE_LABELS = {
 }
 
 
+async def _cloud_french_copy(rt: Runtime, job: Job, url: str, token: CancelToken,
+                             reporter: ProgressReporter, style: str,
+                             with_subs: bool):
+    """Source with several voices, one of them French, and no subtitles needed
+    → CloudConvert makes a copy that has ONLY the French audio (stream copy)
+    and we download that smaller file instead of the original.
+
+    Returns the CloudAudioCopy (call .delete() when done) or None when there
+    is nothing to do or anything fails — the caller then downloads the
+    original, and the local French-audio step takes over as before.
+    """
+    import os
+    from bot.jobs.fc_pipeline import _cancellable
+    from bot.services import cloudconvert
+    from bot.services.audio_pick import should_filter
+
+    keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
+    if not keys or with_subs:            # subtitles need the original streams
+        return None
+    try:
+        media = await probe_media(url, ffprobe=rt.config.ffprobe_path, timeout=60)
+    except ProbeError as exc:
+        log.info("Job %s: audio probe failed (%s) — original download", job.id, exc)
+        return None
+    fr = should_filter(media.audio)
+    if fr is None:
+        return None
+    started = time.monotonic()
+    stages = panels.pipeline_stages("download", with_subtitles=False)
+
+    async def _cc_progress(pct: float, detail: str) -> None:
+        await reporter.update(
+            panels.stage_panel(
+                title="Voix française · CloudConvert", icon="🇫🇷",
+                filename=job.input_name, stages=stages, note=detail, pct=pct,
+                elapsed=time.monotonic() - started, style=style),
+            reply_markup=keyboards.cancel_only(job.id))
+
+    try:
+        copy = await _cancellable(
+            cloudconvert.keep_audio_cloud(
+                keys, video_url=url, source_name=job.input_name,
+                audio_index=fr, process_cb=_cc_progress), token)
+    except Exception as exc:  # noqa: BLE001 — cancellation passes through
+        log.warning("Job %s: CloudConvert French-audio step failed (%s) — "
+                    "original download", job.id, exc)
+        return None
+    log.info("Job %s: French audio (track %d) isolated on CloudConvert",
+             job.id, fr)
+    return copy
+
+
+async def _download_maybe_french(rt: Runtime, job: Job, url: str, dest: Path,
+                                 token: CancelToken, reporter: ProgressReporter,
+                                 style: str, with_subs: bool, progress_cb) -> Path:
+    """download_url(), but from the CloudConvert French-only copy when one can
+    be made (see _cloud_french_copy)."""
+    copy = await _cloud_french_copy(rt, job, url, token, reporter, style, with_subs)
+    try:
+        return await download_url(
+            copy.url if copy else url, dest, max_bytes=rt.config.max_input_size,
+            progress_cb=progress_cb, cancel_token=token)
+    finally:
+        if copy is not None:
+            try:
+                await copy.delete()
+            except Exception as exc:  # noqa: BLE001 — best effort
+                log.warning("Job %s: CloudConvert cleanup failed: %s", job.id, exc)
+
+
 async def _acquire_input(rt: Runtime, job: Job, work: Path,
                          token: CancelToken, reporter: ProgressReporter,
                          style: str = "A", with_subs: bool = False) -> Path:
@@ -428,10 +498,9 @@ async def _acquire_input(rt: Runtime, job: Job, work: Path,
         )
 
     if job.input_type == InputType.URL:
-        return await download_url(
-            job.input_ref, dest, max_bytes=cfg.max_input_size,
-            progress_cb=_dl_progress, cancel_token=token,
-        )
+        return await _download_maybe_french(
+            rt, job, job.input_ref, dest, token, reporter, style, with_subs,
+            _dl_progress)
 
     if job.input_type == InputType.SEEDR_FILE:
         folder_id = job.seedr.get("folder_id")
@@ -440,10 +509,9 @@ async def _acquire_input(rt: Runtime, job: Job, work: Path,
                                proxy=cfg.seedr_proxy) as sc:
             url = await _seedr_file_url(sc, int(job.input_ref), folder_id,
                                         job.input_name, prefer_video=True)
-            path = await download_url(
-                url, dest, max_bytes=cfg.max_input_size,
-                progress_cb=_dl_progress, cancel_token=token,
-            )
+            path = await _download_maybe_french(
+                rt, job, url, dest, token, reporter, style, with_subs,
+                _dl_progress)
             sub_id = job.seedr.get("sub_id")
             if sub_id:
                 sub_name = str(job.seedr.get("sub_name") or "sub.ass")
