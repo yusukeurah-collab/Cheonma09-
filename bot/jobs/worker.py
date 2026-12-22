@@ -674,9 +674,11 @@ async def _run_download(rt: Runtime, job: Job, input_path: Path, work: Path,
     if fr_idx is not None:
         token.raise_if_cancelled()
         await reporter.update(
-            "🇫🇷 <b>VOIX FRANÇAISE</b>\n" + panels.SEP + "\n"
-            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
-            "Conservation de la piste audio française uniquement…",
+            panels.stage_panel(
+                title="Voix française", icon="🇫🇷", filename=job.input_name,
+                stages=panels.pipeline_stages("upload", with_subtitles=False),
+                note="Conservation de la piste audio française uniquement…",
+                show_bar=False, style=style),
             reply_markup=keyboards.cancel_only(job.id), force=True,
         )
         fr_tmp = final.with_name(final.stem + ".fr" + final.suffix)

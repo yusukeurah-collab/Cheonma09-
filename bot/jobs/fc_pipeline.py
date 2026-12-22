@@ -234,10 +234,12 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
 
         async def _cc_progress(pct: float, detail: str) -> None:
             await reporter.update(
-                "🇫🇷 <b>VOIX FRANÇAISE · CLOUDCONVERT</b>\n" + panels.SEP + "\n"
-                f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
-                f"{panels.bar(pct, style)}  <b>{pct:.0f}%</b>\n"
-                f"⚙️ {detail}\n⏱ {int(time.monotonic() - cc_started)}s",
+                panels.stage_panel(
+                    title="Voix française · CloudConvert", icon="🇫🇷",
+                    filename=job.input_name,
+                    stages=panels.pipeline_stages("analyse", with_subtitles=True),
+                    note=detail, pct=pct,
+                    elapsed=time.monotonic() - cc_started, style=style),
                 reply_markup=keyboards.cancel_only(job.id))
 
         try:
@@ -284,9 +286,11 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
                            progress_cb=_progress, cancel_token=token)
         token.raise_if_cancelled()
         await reporter.update(
-            "🇫🇷 <b>VOIX FRANÇAISE</b>\n" + panels.SEP + "\n"
-            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
-            "Conservation de la piste audio française uniquement…",
+            panels.stage_panel(
+                title="Voix française", icon="🇫🇷", filename=job.input_name,
+                stages=panels.pipeline_stages("analyse", with_subtitles=True),
+                note="Conservation de la piste audio française uniquement…",
+                show_bar=False, style=style),
             reply_markup=keyboards.cancel_only(job.id), force=True)
         ok = await keep_only_audio(src, out, fr, ffmpeg=cfg.ffmpeg_path,
                                    keep_subs=False)
@@ -383,10 +387,10 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     # ── 1. Resolve the video URL (+ external subtitle) ──────────────────
     await rt.repo.transition(job.id, JobStatus.DOWNLOADING, stage="preparing")
     await reporter.update(
-        "🔎 <b>PREPARING</b>\n" + panels.SEP + "\n"
-        f"📄 <code>{panels.short_name(job.input_name)}</code>\n"
-        f"🎯 <i>{settings_line}</i>\n\n"
-        + "\n".join(panels.stage_checklist(stages)),
+        panels.stage_panel(
+            title="Preparing", icon="🔎", filename=job.input_name,
+            profile=settings_line, stages=stages, show_bar=False,
+            style=style),
         reply_markup=keyboards.cancel_only(job.id),
     )
     video_url = await _resolve_video_url(rt, job, work, token)
@@ -396,10 +400,12 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     await rt.repo.transition(job.id, JobStatus.PREPARING_SUBTITLES,
                              stage="subtitles")
     await reporter.update(
-        "💬 <b>PREPARING SUBTITLES</b>\n" + panels.SEP + "\n"
-        f"📄 <code>{panels.short_name(job.input_name)}</code>\n"
-        + ("🧩 <i>Extracting the French track…</i>"
-           if o.get("subtitle_source") == "embedded_auto" else ""),
+        panels.stage_panel(
+            title="Preparing subtitles", icon="💬", filename=job.input_name,
+            stages=panels.pipeline_stages("subtitles", with_subtitles=True),
+            note=("Extracting the French track…"
+                  if o.get("subtitle_source") == "embedded_auto" else ""),
+            show_bar=False, style=style),
         reply_markup=keyboards.cancel_only(job.id),
     )
     try:
@@ -414,10 +420,12 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         rt, job, video_url, media, work, token, reporter, style, cleanups)
     if fr_local:
         await reporter.update(
-            "☁️ <b>FREECONVERT</b>\n" + panels.SEP + "\n"
-            f"📄 <code>{panels.short_name(job.input_name)}</code>\n"
-            f"🎯 <i>{settings_line}</i>\n\n"
-            "📤 Envoi de la version voix française…",
+            panels.stage_panel(
+                title="FreeConvert", icon="☁️", filename=job.input_name,
+                profile=settings_line,
+                stages=panels.pipeline_stages("encode", with_subtitles=True),
+                note="Envoi de la version voix française…",
+                show_bar=False, style=style),
             reply_markup=keyboards.cancel_only(job.id), force=True)
     fc_video_url = fr_remote or ("" if fr_local else video_url)
     token.raise_if_cancelled()
@@ -442,11 +450,12 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     async def _on_process(pct: float, detail: str) -> None:
         await rt.repo.update_fields(job.id, progress=pct)
         await reporter.update(
-            "☁️ <b>FREECONVERT</b>\n" + panels.SEP + "\n"
-            f"📄 <code>{panels.short_name(job.input_name)}</code>\n"
-            f"🎯 <i>{settings_line}</i>\n\n"
-            f"{panels.bar(pct, style)}  <b>{pct:.0f}%</b>\n"
-            f"⚙️ {detail}\n⏱ {int(time.monotonic() - fc_started)}s",
+            panels.stage_panel(
+                title="FreeConvert", icon="☁️", filename=job.input_name,
+                profile=settings_line,
+                stages=panels.pipeline_stages("encode", with_subtitles=True),
+                note=detail, pct=pct,
+                elapsed=time.monotonic() - fc_started, style=style),
             reply_markup=keyboards.cancel_only(job.id),
         )
 
@@ -454,9 +463,11 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         last["phase"] = "download"
         await rt.repo.update_fields(job.id, progress=pct)
         await reporter.update(
-            "📥 <b>FETCHING RESULT</b>\n" + panels.SEP + "\n"
-            f"📄 <code>{panels.short_name(job.input_name)}</code>\n\n"
-            f"{panels.bar(pct, style)}  <b>{pct:.0f}%</b>\n{detail}",
+            panels.stage_panel(
+                title="Fetching result", icon="📥", filename=job.input_name,
+                stages=panels.pipeline_stages("upload", with_subtitles=True),
+                note=detail, pct=pct,
+                elapsed=time.monotonic() - fc_started, style=style),
             reply_markup=keyboards.cancel_only(job.id),
         )
 

@@ -103,7 +103,7 @@ def stage_checklist(stages: list[tuple[str, str]], per_row: int = 2) -> list[str
     Statuses: done | active | waiting | pending | failed | cancelled | skipped.
     """
     cells = [
-        f"{STAGE_ICONS.get(status, '▫️')} {escape(short_name(label, 14))}"
+        f"{STAGE_ICONS.get(status, '▫️')} {escape(short_name(label, 18))}"
         for label, status in stages if label
     ]
     return ["  ·  ".join(cells[i:i + per_row])
@@ -189,6 +189,46 @@ def transfer_panel(*, title: str, icon: str, filename: str, done: int,
     tail = []
     if speed > 0 and total > done:
         tail.append(f"⏳ ETA {fmt_hms((total - done) / speed)}")
+    if elapsed > 0:
+        tail.append(f"⏱ {fmt_hms(elapsed)}")
+    if tail:
+        lines.append(" · ".join(tail))
+    return _finish(lines, style)
+
+
+def stage_panel(*, title: str, icon: str, filename: str,
+                stages: list[tuple[str, str]] | None = None,
+                tag: str = "", source: str = "", profile: str = "",
+                note: str = "", pct: float | None = None,
+                show_bar: bool = True, extra: list[str] | None = None,
+                elapsed: float = 0.0, eta: float | None = None,
+                style: str = "A") -> str:
+    """Same look as `transfer_panel` for any step: title, file, stage
+    checklist, bar, extra lines, ETA / elapsed. `pct=None` + `show_bar=True`
+    draws an empty bar ("…") for a step with no measurable progress yet;
+    `show_bar=False` hides the bar (quick steps)."""
+    head = f"{icon} <b>{escape(title.upper())}</b>"
+    if tag:
+        head += f" · {escape(tag)}"
+    lines = [head, SEP, f"📄 <code>{escape(short_name(filename))}</code>"]
+    if source:
+        lines.append(f"🔗 <i>{escape(source)}</i>")
+    if profile:
+        lines.append(f"🎯 <i>{escape(profile)}</i>")
+    if stages:
+        lines.append("")
+        lines += stage_checklist(stages)
+    lines.append("")
+    if show_bar:
+        lines.append(f"{bar(pct or 0.0, style)}  "
+                     + (f"<b>{pct:.1f}%</b>" if pct is not None else "…"))
+    if note:
+        lines.append(f"⚙️ {escape(note)}")
+    if extra:
+        lines += extra
+    tail = []
+    if eta is not None and eta > 0:
+        tail.append(f"⏳ ETA {fmt_hms(eta)}")
     if elapsed > 0:
         tail.append(f"⏱ {fmt_hms(elapsed)}")
     if tail:
@@ -359,38 +399,25 @@ def cloud_panel(*, title: str = "COMPRESSION", size_label: str, steps: list[str]
                 elapsed: float, written: int | None = None,
                 speed_line: str = "", eta: float | None = None,
                 style: str = "A") -> str:
-    """Live panel for FreeConvert / CloudConvert compression (French).
+    """Live panel for the cloud flows (compression, watermark) — same
+    look as every other progress panel (see `stage_panel`).
 
     Only shows what is really known: `pct=None` means the stage has no
     measurable progress yet (empty bar, no percentage, no ETA).
     """
-    lines = [
-        f"⚡ <b>{escape(title)} · {escape(size_label)}</b>",
-        "",
-        step_line(steps, current),
-        "",
-        f"🎞️ <code>{escape(short_name(filename))}</code>",
-        "",
-        f"🎛️ Profil : {escape(profile_line)}",
-        f"⚙️ Moteur : {escape(engine_line)}",
-    ]
+    stages = [(label, "done" if n < current else "active" if n == current
+               else "pending") for n, label in enumerate(steps)]
+    extra: list[str] = []
     if source_size:
-        lines.append(f"💾 Source : {_fr_size(source_size)}")
-    lines.append("")
-    lines.append(f"{bar(pct or 0.0, style)} "
-                 + (f"<b>{pct:.0f} %</b>" if pct is not None else "…"))
-    extra = []
+        extra.append(f"💾 Source : {human_size(source_size)}")
     if written:
-        extra.append(f"📦 Écrit : {_fr_size(written)}")
-        if pct and pct >= 5 and written:
-            extra.append(f"📉 Estimé : ~{_fr_size(written / (pct / 100))}")
+        line = f"📦 {human_size(written)}"
+        if pct and pct >= 5:
+            line += f" / ~{human_size(written / (pct / 100))}"
+        extra.append(line)
     if speed_line:
-        extra.append(f"🚄 Cadence : {escape(speed_line)}")
-    if extra:
-        lines.append("")
-        lines.extend(extra)
-    lines.append("")
-    if eta is not None and eta > 0:
-        lines.append(f"⏳ Reste ~{_fr_dur(eta)}")
-    lines.append(f"⏱ Écoulé {_fr_dur(elapsed)}")
-    return "\n".join(lines)
+        extra.append(f"🚄 {escape(speed_line)}")
+    return stage_panel(
+        title=title, tag=size_label, icon="☁️", filename=filename,
+        source=engine_line, profile=profile_line, stages=stages,
+        pct=pct, extra=extra, elapsed=elapsed, eta=eta, style=style)
