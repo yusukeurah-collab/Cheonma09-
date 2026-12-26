@@ -348,3 +348,99 @@ def test_internal_error_message_is_short_and_without_links():
     assert out.startswith("RuntimeError:") and "SECRET" not in out
     assert "<url>" in out and len(out) <= 160
     assert _short_error(KeyError()) == "KeyError"
+
+
+# ── FreeConvert refuses the CloudConvert link: fall back, still deliver ──
+
+def _fr_cc_setup(env, tmp_path, monkeypatch):
+    from tests.test_audio_pick import aud, _multi_media
+    from bot.services import cloudconvert as cc
+    import bot.services.download as dl
+
+    class Copy:
+        url = "https://cc.example/out.mkv"
+
+        async def delete(self):
+            pass
+
+    async def fake_keep(keys, **kw):
+        return Copy()
+
+    async def fake_probe(path, **kw):
+        m = _multi_media(aud("jpn", i=1), aud("fre", i=2))
+        m.size = 1000
+        return m
+
+    async def fake_download(url, dest, **kw):
+        Path(dest).write_bytes(b"x" * 64)
+        return Path(dest)
+
+    monkeypatch.setattr(cc, "keep_audio_cloud", fake_keep)
+    monkeypatch.setattr(fc_pipeline, "probe_media", fake_probe)
+    monkeypatch.setattr(dl, "download_url", fake_download)
+    monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "cc1")
+
+
+async def test_fc_refuses_cc_link_then_copy_is_uploaded(env):
+    job = await _queued_job(env, source="embedded_auto", sub_text=None,
+                            fc_style="orig")
+    _fr_cc_setup(env, env.tmp, env.monkeypatch)
+    seen = []
+
+    async def flaky(api_keys, video_url, source_name, subtitle_path, dest_dir, **kw):
+        seen.append((video_url, kw.get("local_video_path", "")))
+        if video_url.startswith("https://cc.example"):
+            raise RuntimeError("FreeConvert a terminé sans aucun fichier "
+                               "exporté: import-video failed")
+        out = Path(dest_dir) / "Show EP01.mp4"
+        out.write_bytes(b"\0" * 2048)
+        return str(out)
+
+    env.monkeypatch.setattr(fc_pipeline.freeconvert, "hardsub_remote_url", flaky)
+    await _run(env, job)
+    assert seen[0][0] == "https://cc.example/out.mkv"
+    assert seen[1][0] == "" and seen[1][1].endswith(".mkv")   # same copy, uploaded
+    assert len(seen) == 2                                       # French voice kept
+    assert (await env.rt.repo.get(job.id)).status == JobStatus.COMPLETED
+
+
+async def test_fc_last_resort_is_the_original_link(env):
+    job = await _queued_job(env, source="embedded_auto", sub_text=None,
+                            fc_style="orig")
+    _fr_cc_setup(env, env.tmp, env.monkeypatch)
+    seen = []
+
+    async def only_original(api_keys, video_url, source_name, subtitle_path,
+                            dest_dir, **kw):
+        seen.append((video_url, kw.get("local_video_path", "")))
+        if video_url != "https://cdn.example/Show.S01E01.mkv":
+            raise RuntimeError("import-video failed")
+        out = Path(dest_dir) / "Show EP01.mp4"
+        out.write_bytes(b"\0" * 2048)
+        return str(out)
+
+    env.monkeypatch.setattr(fc_pipeline.freeconvert, "hardsub_remote_url",
+                            only_original)
+    reporter = StubReporter()
+    j = await env.rt.repo.get(job.id)
+    await fc_pipeline.run_fc_job(env.rt, j, CancelToken(), reporter, 0.0, {}, "A")
+    assert [u for u, _ in seen] == ["https://cc.example/out.mkv", "",
+                                    "https://cdn.example/Show.S01E01.mkv"]
+    assert any("Voix française non isolée" in t for t in reporter.texts)
+    assert (await env.rt.repo.get(job.id)).status == JobStatus.COMPLETED
+
+
+async def test_real_errors_are_not_retried(env):
+    job = await _queued_job(env, source="upload", fc_style="b")
+    calls = []
+
+    async def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("FreeConvert key refused")
+
+    env.monkeypatch.setattr(fc_pipeline.freeconvert, "hardsub_remote_url", boom)
+    j = await env.rt.repo.get(job.id)
+    with pytest.raises(RuntimeError):
+        await fc_pipeline.run_fc_job(env.rt, j, CancelToken(), StubReporter(),
+                                     0.0, {}, "A")
+    assert len(calls) == 1          # single voice → single attempt, nothing to fall back to

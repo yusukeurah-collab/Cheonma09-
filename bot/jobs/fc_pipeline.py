@@ -437,7 +437,6 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
                 note="Envoi de la version voix française…",
                 show_bar=False, style=style),
             reply_markup=keyboards.cancel_only(job.id), force=True)
-    fc_video_url = fr_remote or ("" if fr_local else video_url)
     token.raise_if_cancelled()
 
     # Source size: from the probe we just made, else the link-intake probe.
@@ -596,50 +595,100 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         delivered.append((res_h, output_path, out_size))
 
     # ── 3. FreeConvert ──────────────────────────────────────────────────
-    if multi:
-        # One FreeConvert job: the video is imported once and the subtitle is
-        # sent once; every selected quality is its own convert + export task.
-        keyed = {(f"{r}p" if r else "orig"): r for r in resolutions}
-        fc_failures: dict[str, str] = {}
+    # What FreeConvert imports, best option first. The French-only copy made
+    # on CloudConvert can be refused by FreeConvert's importer ("import-video
+    # failed"): then the same copy is uploaded instead, and as a last resort
+    # the original link is used (all voices kept) so the job still delivers.
+    async def _call_fc(fc_video_url: str, fr_local: str) -> None:
+        if multi:
+            # One FreeConvert job: the video is imported once and the subtitle is
+            # sent once; every selected quality is its own convert + export task.
+            keyed = {(f"{r}p" if r else "orig"): r for r in resolutions}
+            fc_failures: dict[str, str] = {}
 
-        async def _on_ready(label: str, path: str) -> None:
-            await _deliver(keyed[label], Path(path))
+            async def _on_ready(label: str, path: str) -> None:
+                await _deliver(keyed[label], Path(path))
 
-        produced = await _cancellable(
-            freeconvert.hardsub_remote_url_multi(
-                cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
-                str(out_dir),
-                qualities={k: sizes[r] for k, r in keyed.items()},
-                quality_profile="balanced", style_key=style_key,
-                codec="h264", local_video_path=fr_local,
-                process_cb=_on_process,
-                download_cb=_on_download, failures=fc_failures,
-                url_cb=((lambda k, u: _send_link(
-                    _res_label(keyed[k]), u)) if send_link else None),
-                on_ready=_on_ready,
-            ),
-            token,
-        )
-        # Anything not already delivered while FreeConvert was still working.
-        for label, path in produced.items():
-            await _deliver(keyed[label], Path(path))
-        for label, reason in fc_failures.items():
-            skipped.append(f"{_res_label(keyed[label])}: FreeConvert — {reason}")
-    else:
-        res = resolutions[0]
-        output = await _cancellable(
-            freeconvert.hardsub_remote_url(
-                cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
-                str(out_dir),
-                quality_profile="balanced", resize=sizes[res],
-                style_key=style_key, codec="h264",
-                local_video_path=fr_local,
-                process_cb=_on_process, download_cb=_on_download,
-                url_cb=((lambda u: _send_link("", u)) if send_link else None),
-            ),
-            token,
-        )
-        await _deliver(res, Path(output))
+            produced = await _cancellable(
+                freeconvert.hardsub_remote_url_multi(
+                    cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
+                    str(out_dir),
+                    qualities={k: sizes[r] for k, r in keyed.items()},
+                    quality_profile="balanced", style_key=style_key,
+                    codec="h264", local_video_path=fr_local,
+                    process_cb=_on_process,
+                    download_cb=_on_download, failures=fc_failures,
+                    url_cb=((lambda k, u: _send_link(
+                        _res_label(keyed[k]), u)) if send_link else None),
+                    on_ready=_on_ready,
+                ),
+                token,
+            )
+            # Anything not already delivered while FreeConvert was still working.
+            for label, path in produced.items():
+                await _deliver(keyed[label], Path(path))
+            for label, reason in fc_failures.items():
+                skipped.append(f"{_res_label(keyed[label])}: FreeConvert — {reason}")
+        else:
+            res = resolutions[0]
+            output = await _cancellable(
+                freeconvert.hardsub_remote_url(
+                    cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
+                    str(out_dir),
+                    quality_profile="balanced", resize=sizes[res],
+                    style_key=style_key, codec="h264",
+                    local_video_path=fr_local,
+                    process_cb=_on_process, download_cb=_on_download,
+                    url_cb=((lambda u: _send_link("", u)) if send_link else None),
+                ),
+                token,
+            )
+            await _deliver(res, Path(output))
+
+    attempts: list[tuple[str, str]] = []             # (label, kind)
+    if fr_remote:
+        attempts += [("cc-url", "url"), ("cc-upload", "upload")]
+    elif fr_local:
+        attempts += [("local-upload", "upload")]
+    attempts.append(("original", "url"))
+    voice_note = ""
+    for n, (label, kind) in enumerate(attempts):
+        token.raise_if_cancelled()
+        try:
+            if label == "cc-url":
+                await _call_fc(fr_remote, "")
+            elif label == "cc-upload":
+                from bot.services.download import download_url
+                copy = work / "input" / ("fr_cc" + (Path(job.input_name).suffix
+                                                    or ".mkv"))
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                await download_url(fr_remote, copy, max_bytes=cfg.max_input_size,
+                                   cancel_token=token)
+                fr_local = str(copy)
+                await _call_fc("", fr_local)
+            elif label == "local-upload":
+                await _call_fc("", fr_local)
+            else:
+                if fr_remote or fr_local:
+                    voice_note = ("⚠️ Voix française non isolée "
+                                  "(toutes les voix conservées).")
+                await _call_fc(video_url, "")
+            break
+        except ValidationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — CancelledError passes through
+            if delivered or n == len(attempts) - 1:
+                raise
+            log.warning("Job %s: FreeConvert attempt '%s' failed (%s) — "
+                        "trying '%s'", job.id, label, exc, attempts[n + 1][0])
+            await reporter.update(
+                panels.stage_panel(
+                    title="FreeConvert", icon="☁️", filename=job.input_name,
+                    profile=settings_line,
+                    stages=panels.pipeline_stages("encode", with_subtitles=with_subs),
+                    note="Nouvel essai (import différent)…",
+                    show_bar=False, style=style),
+                reply_markup=keyboards.cancel_only(job.id), force=True)
     token.raise_if_cancelled()
     if not delivered:
         raise ValidationError("No output could be delivered: "
@@ -655,6 +704,8 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         settings_line=settings_line, job_id=job.id)
     if skipped:
         done_text += "\n⚠️ Skipped: " + "; ".join(skipped)
+    if voice_note:
+        done_text += "\n" + voice_note
     await reporter.update(done_text, force=True)
     await cleanup_job_dir(rt.repo, cfg.work_dir, job.id)
     await _maybe_delete_seedr_folder(rt, job.id)
