@@ -16,6 +16,7 @@ instead of failing.
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 import time
 from pathlib import Path
@@ -195,6 +196,12 @@ async def _resolve_subtitle(rt: Runtime, job: Job, video_url: str,
     fps = media.main_video.fps if media and media.main_video else 23.976
     prepared = prepare_subtitle_file(raw, work / "subtitles", fps=fps)
     return str(prepared.path), media
+
+
+# FreeConvert encoding profile. "light" = fast AND light files (veryfast, CRF 27,
+# a bit more at 480p/360p, audio 96k). Others: turbo (fastest, bigger files),
+# fast, balanced, small, best — set FC_QUALITY_PROFILE to change.
+FC_PROFILE = os.environ.get("FC_QUALITY_PROFILE", "light")
 
 
 async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
@@ -614,7 +621,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
                     cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
                     str(out_dir),
                     qualities={k: sizes[r] for k, r in keyed.items()},
-                    quality_profile="balanced", style_key=style_key,
+                    quality_profile=FC_PROFILE, style_key=style_key,
                     codec="h264", local_video_path=fr_local,
                     process_cb=_on_process,
                     download_cb=_on_download, failures=fc_failures,
@@ -635,7 +642,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
                 freeconvert.hardsub_remote_url(
                     cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
                     str(out_dir),
-                    quality_profile="balanced", resize=sizes[res],
+                    quality_profile=FC_PROFILE, resize=sizes[res],
                     style_key=style_key, codec="h264",
                     local_video_path=fr_local,
                     process_cb=_on_process, download_cb=_on_download,

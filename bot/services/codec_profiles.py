@@ -412,3 +412,18 @@ async def describe_fc_support(api_key: Optional[str] = None) -> str:
         else:
             lines.append(f"{CODECS[key].tag} : " + ", ".join(f"{k}={v}" for k, v in opts.items()))
     return "\n".join(lines)
+
+
+_FASTEST_SPEEDS = ("ultrafast", "superfast", "veryfast")
+
+
+async def fastest_fc_speed(input_format: str, api_key: Optional[str] = None) -> str:
+    """Réglage d'encodage H.264 le plus rapide que FreeConvert accepte vraiment
+    (lu dans la liste d'options de l'API). "veryfast" — déjà utilisé par le
+    profil « fast » — si la liste est injoignable."""
+    known = await fetch_fc_video_options(input_format, "mp4", api_key)
+    allowed = _enum_values((known or {}).get("video_encoding_speed_h264_265"))
+    for speed in _FASTEST_SPEEDS:
+        if speed in allowed:
+            return speed
+    return "veryfast"

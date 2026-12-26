@@ -412,7 +412,7 @@ def _collect_env() -> dict[str, str]:
     }
     # Optional passthroughs (only set if present in Secrets)
     for opt in ("SEEDR_AUTO_DELETE", "SEEDR_POLL_INTERVAL", "SEEDR_TIMEOUT_HOURS",
-                "MIN_FREE_DISK_GB", "JOB_TIMEOUT_HOURS", "JOB_RETENTION_HOURS",
+                "FC_QUALITY_PROFILE", "MIN_FREE_DISK_GB", "JOB_TIMEOUT_HOURS", "JOB_RETENTION_HOURS",
                 "DEFAULT_VIDEO_CODEC", "DEFAULT_AUDIO_CODEC", "DEFAULT_RESOLUTION",
                 "FALLBACK_FONT", "PROGRESS_UPDATE_INTERVAL",
                 "WATERMARK_IMAGE", "WATERMARK_SIZE", "WATERMARK_LOGO_WIDTH",

@@ -37,9 +37,14 @@ class QualityProfile:
     label: str
     crf: int
     speed: str
+    low_res_bonus: int = 0     # +bonus CRF at <=480p, +2*bonus at <=360p (smaller files)
+    audio_kbps: int = 0        # 0 = use the Settings audio bitrate; else a cap
 
 
 QUALITY_PROFILES = {
+    "light": QualityProfile("light", "Light", 27, "veryfast",
+                            low_res_bonus=1, audio_kbps=96),
+    "turbo": QualityProfile("turbo", "Turbo", 25, "ultrafast"),
     "fast": QualityProfile("fast", "Fast", 25, "veryfast"),
     "balanced": QualityProfile("balanced", "Balanced", 23, "medium"),
     "small": QualityProfile("small", "Small", 28, "faster"),
@@ -58,6 +63,34 @@ def quality_label(profile: str | None) -> str:
 
 def parse_api_keys(raw: str) -> list[str]:
     return [key.strip() for key in (raw or "").split(",") if key.strip()]
+
+
+def _tune_options(options: dict, cfg: QualityProfile, height: int = 0) -> None:
+    """Profile tuning on top of the generic options: a slightly higher CRF for
+    small resolutions (they hardly show the difference, files get lighter) and
+    an audio bitrate cap."""
+    if cfg.low_res_bonus and height and "video_crf_h264" in options:
+        step = 2 if height <= 360 else 1 if height <= 480 else 0
+        options["video_crf_h264"] = options["video_crf_h264"] + step * cfg.low_res_bonus
+    if cfg.audio_kbps and options.get("audio_codec") == "aac":
+        current = str(options.get("audio_bitrate_aac", "128k")).rstrip("k")
+        try:
+            kbps = min(int(current), cfg.audio_kbps)
+        except ValueError:
+            kbps = cfg.audio_kbps
+        options["audio_bitrate_aac"] = f"{kbps}k"
+
+
+async def _profile_for(api_key: str, quality_profile: str,
+                       input_format: str) -> QualityProfile:
+    """Selected profile; « turbo » uses the fastest encoding speed that
+    FreeConvert really offers (never an unsupported value)."""
+    from dataclasses import replace
+    from bot.services.codec_profiles import fastest_fc_speed
+    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
+    if cfg.key == "turbo":
+        cfg = replace(cfg, speed=await fastest_fc_speed(input_format, api_key))
+    return cfg
 
 
 async def _codec_setup(api_key: str, codec: Optional[str], cfg: QualityProfile, input_format: str):
@@ -624,12 +657,12 @@ async def hardsub_remote_url(
     """
     keys = parse_api_keys(api_keys)
     api_key = await pick_working_key(keys)
-    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
 
     clean_source_name = unquote(source_name)
 
     base = os.path.splitext(os.path.basename(clean_source_name))[0]
     input_format = os.path.splitext(clean_source_name)[1].lstrip(".").lower() or "mkv"
+    cfg = await _profile_for(api_key, quality_profile, input_format)
 
     codec_key, fc_codec_opts, audio_kbps = await _codec_setup(api_key, codec, cfg, input_format)
 
@@ -653,6 +686,8 @@ async def hardsub_remote_url(
         resize=resize,
     )
     merge_fc_video_options(payload["tasks"]["hardsub"]["options"], fc_codec_opts, audio_kbps)
+    _tune_options(payload["tasks"]["hardsub"]["options"], cfg,
+                  resize[1] if resize else 0)
 
     job = await _post_job_with_source(api_key, payload, local_video_path)
     job_id = job.get("id", "?")
@@ -769,11 +804,11 @@ async def hardsub_remote_url_multi(
     """
     keys = parse_api_keys(api_keys)
     api_key = await pick_working_key(keys)
-    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
 
     clean_source_name = unquote(source_name)
     base = os.path.splitext(os.path.basename(clean_source_name))[0]
     input_format = os.path.splitext(clean_source_name)[1].lstrip(".").lower() or "mkv"
+    cfg = await _profile_for(api_key, quality_profile, input_format)
 
     codec_key, fc_codec_opts, audio_kbps = await _codec_setup(api_key, codec, cfg, input_format)
 
@@ -799,6 +834,8 @@ async def hardsub_remote_url_multi(
     for task_name, task in payload["tasks"].items():
         if task_name.startswith("convert_"):
             merge_fc_video_options(task["options"], fc_codec_opts, audio_kbps)
+            size = qualities.get(task_name[len("convert_"):])
+            _tune_options(task["options"], cfg, size[1] if size else 0)
 
     job = await _post_job_with_source(api_key, payload, local_video_path)
     job_id = job.get("id", "?")
@@ -824,6 +861,8 @@ async def hardsub_remote_url_multi(
         if not busy and process_cb:
             await process_cb(pct, msg)
 
+    downloads: dict[str, asyncio.Future] = {}
+
     async def _deliver_worker() -> None:
         nonlocal busy
         while True:
@@ -832,8 +871,10 @@ async def hardsub_remote_url_multi(
                 return
             busy = True
             try:
-                path = await _download_file(urls[quality], output_paths[quality],
-                                            _cb_for(quality))
+                # The download started the moment the link appeared (see
+                # _on_poll) — usually already running or done while the
+                # previous quality was being delivered.
+                path = await downloads[quality]
                 results[quality] = path
                 if on_ready:
                     await on_ready(quality, path)
@@ -860,6 +901,10 @@ async def hardsub_remote_url_multi(
                     await url_cb(quality, url)
                 except Exception as exc:
                     log.warning("url_cb a échoué (non bloquant): %s", exc)
+            # One connection per link (FreeConvert links dislike more), but
+            # the different qualities download side by side.
+            downloads[quality] = asyncio.ensure_future(
+                _download_file(url, output_paths[quality], _cb_for(quality)))
             queue.put_nowait(quality)
 
     try:
@@ -871,6 +916,8 @@ async def hardsub_remote_url_multi(
         await worker               # every ready quality downloaded + delivered
     except BaseException as exc:
         worker.cancel()
+        for dl_task in downloads.values():
+            dl_task.cancel()
         if not isinstance(exc, asyncio.CancelledError):
             await _delete_job(api_key, job_id)   # stop paying for the rest
         raise
