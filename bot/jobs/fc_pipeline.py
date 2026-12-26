@@ -465,13 +465,16 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     out_dir = work / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
     fc_started = time.monotonic()
-    last: dict[str, Any] = {"phase": "encode"}
+    last: dict[str, Any] = {"phase": "encode", "provider": "FreeConvert"}
+
+    def _prov(s: str) -> str:
+        return s.replace("FreeConvert", str(last.get("provider", "FreeConvert")), 1)
 
     async def _on_process(pct: float, detail: str) -> None:
         await rt.repo.update_fields(job.id, progress=pct)
         await reporter.update(
             panels.stage_panel(
-                title="FreeConvert", icon="☁️", filename=job.input_name,
+                title=_prov("FreeConvert"), icon="☁️", filename=job.input_name,
                 profile=settings_line,
                 stages=panels.pipeline_stages("encode", with_subtitles=with_subs),
                 note=detail, pct=pct,
@@ -585,8 +588,8 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         caption = build_caption(
             original_name=job.input_name, out_path=output_path,
             media=out_media,
-            plan_summary=(_settings_line(job, res_h) if multi
-                          else settings_line),
+            plan_summary=(_prov(_settings_line(job, res_h)) if multi
+                          else _prov(settings_line)),
             encode_seconds=time.monotonic() - started,
             template=str(o.get("caption_template", "")),
         )
@@ -612,14 +615,26 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     # the original link is used (all voices kept) so the job still delivers.
     async def _call_cc(cc_keys: str, cc_url: str) -> None:
         from bot.services import cloudconvert
-        for res_h in resolutions:
-            out = await _cancellable(
-                cloudconvert.compress_remote_url(
-                    cc_keys, cc_url, job.input_name, str(out_dir),
-                    quality_profile=FC_PROFILE, resize=sizes[res_h],
-                    process_cb=_on_process, download_cb=_on_download),
-                token)
+        last["provider"] = "CloudConvert"
+
+        async def _one(res_h: int) -> None:
+            out = await cloudconvert.compress_remote_url(
+                cc_keys, cc_url, job.input_name, str(out_dir),
+                quality_profile=FC_PROFILE, resize=sizes[res_h],
+                process_cb=_on_process, download_cb=_on_download)
             await _deliver(res_h, Path(out))
+
+        results = await _cancellable(
+            asyncio.gather(*(_one(r) for r in resolutions), return_exceptions=True),
+            token)
+        for res_h, res in zip(resolutions, results):
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
+                skipped.append(f"{_res_label(res_h)}: CloudConvert — {res}")
+        if not delivered:
+            raise ValidationError("CloudConvert n'a livré aucune qualité : "
+                                  + "; ".join(skipped))
 
     async def _call_fc(fc_video_url: str, fr_local: str) -> None:
         try:
@@ -735,7 +750,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     done_text = panels.done_panel(
         filename=shown, out_size=sum(sz for _, _, sz in delivered),
         elapsed=time.monotonic() - started,
-        settings_line=settings_line, job_id=job.id)
+        settings_line=_prov(settings_line), job_id=job.id)
     if skipped:
         done_text += "\n⚠️ Skipped: " + "; ".join(skipped)
     if voice_note:
