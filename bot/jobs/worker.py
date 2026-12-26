@@ -360,6 +360,13 @@ async def _run_pipeline(rt: Runtime, job: Job, token: CancelToken,
     await _maybe_delete_seedr_folder(rt, job.id)
 
 
+# A free Seedr account sometimes lists a folder before its files are settled
+# (or loses them for a moment while other transfers run): look a few times
+# before concluding that the file is really gone.
+_SEEDR_RERESOLVE_TRIES = 4
+_SEEDR_RERESOLVE_WAIT = 5.0
+
+
 async def _seedr_file_url(sc, file_id: int, folder_id, expected_name: str,
                           *, prefer_video: bool) -> str:
     """Get a Seedr download URL, re-resolving the file id from its folder if
@@ -371,20 +378,29 @@ async def _seedr_file_url(sc, file_id: int, folder_id, expected_name: str,
         if not folder_id:
             raise
         from bot.utils.matching import VIDEO_EXTS, normalize_name
-        try:
-            files = await sc.walk_folder(int(folder_id))
-        except SeedrError:
-            files = []
         want = normalize_name(expected_name)
-        match = next((f for f in files if normalize_name(f.name) == want), None)
-        if match is None and prefer_video:
-            vids = [f for f in files
-                    if Path(f.name).suffix.lower() in VIDEO_EXTS]
-            match = max(vids, key=lambda f: f.size) if vids else None
+        match = None
+        for attempt in range(_SEEDR_RERESOLVE_TRIES):
+            try:
+                files = await sc.walk_folder(int(folder_id))
+            except SeedrError:
+                files = []
+            match = next((f for f in files if normalize_name(f.name) == want), None)
+            if match is None and prefer_video:
+                vids = [f for f in files
+                        if Path(f.name).suffix.lower() in VIDEO_EXTS]
+                match = max(vids, key=lambda f: f.size) if vids else None
+            if match is not None:
+                break
+            if attempt < _SEEDR_RERESOLVE_TRIES - 1:
+                log.info("Seedr file %s not found yet in folder %s (try %d/%d)",
+                         file_id, folder_id, attempt + 1, _SEEDR_RERESOLVE_TRIES)
+                await asyncio.sleep(_SEEDR_RERESOLVE_WAIT)
         if match is None:
             raise SeedrError(
                 "This file is no longer available on Seedr (it may have been "
-                "evicted while other transfers ran). Please re-send the magnet."
+                "evicted while other transfers ran — check the free space with "
+                "/seedr). Please re-send the magnet, one at a time."
             ) from exc
         log.info("Re-resolved stale Seedr file id %s -> %s", file_id, match.id)
         return await sc.fetch_file_url(match.id)

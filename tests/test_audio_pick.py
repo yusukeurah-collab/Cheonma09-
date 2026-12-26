@@ -459,3 +459,53 @@ def test_download_uses_copy_url_then_deletes_job(monkeypatch, tmp_path):
     asyncio.run(worker._download_maybe_french(
         rt, job, "https://seedr/v.mkv", dest, tok, rep, "A", False, None))
     assert calls == {"url": "https://seedr/v.mkv"}
+
+
+# ── Seedr: look a few times before declaring a file evicted ─────────────
+def _seedr_fake(listing_sequence, fetch_ok_ids):
+    from types import SimpleNamespace
+    from bot.services.seedr import SeedrError
+    calls = {"walk": 0}
+
+    class SC:
+        async def fetch_file_url(self, file_id):
+            if file_id in fetch_ok_ids:
+                return f"https://seedr/{file_id}"
+            raise SeedrError("404")
+
+        async def walk_folder(self, folder_id):
+            i = min(calls["walk"], len(listing_sequence) - 1)
+            calls["walk"] += 1
+            return listing_sequence[i]
+
+    return SC(), calls, SimpleNamespace
+
+
+def test_seedr_file_found_on_a_later_try(monkeypatch):
+    from types import SimpleNamespace
+    from bot.jobs import worker
+    f = SimpleNamespace(id=99, name="Show.S01E01.mkv", size=10)
+    sc, calls, _ = _seedr_fake([[], [], [f]], fetch_ok_ids={99})
+
+    async def no_sleep(_):
+        return None
+    monkeypatch.setattr(worker.asyncio, "sleep", no_sleep)
+    url = asyncio.run(worker._seedr_file_url(
+        sc, 1, 7, "Show.S01E01.mkv", prefer_video=True))
+    assert url == "https://seedr/99" and calls["walk"] == 3
+
+
+def test_seedr_really_gone_still_fails_with_clear_message(monkeypatch):
+    from bot.jobs import worker
+    from bot.services.seedr import SeedrError
+    sc, calls, _ = _seedr_fake([[]], fetch_ok_ids=set())
+    waits = []
+
+    async def fake_sleep(t):
+        waits.append(t)
+    monkeypatch.setattr(worker.asyncio, "sleep", fake_sleep)
+    with pytest.raises(SeedrError, match="no longer available"):
+        asyncio.run(worker._seedr_file_url(
+            sc, 1, 7, "Show.S01E01.mkv", prefer_video=True))
+    assert calls["walk"] == worker._SEEDR_RERESOLVE_TRIES
+    assert len(waits) == worker._SEEDR_RERESOLVE_TRIES - 1
