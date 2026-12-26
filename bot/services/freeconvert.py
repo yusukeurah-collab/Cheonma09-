@@ -42,8 +42,8 @@ class QualityProfile:
 
 
 QUALITY_PROFILES = {
-    "light": QualityProfile("light", "Light", 27, "veryfast",
-                            low_res_bonus=1, audio_kbps=96),
+    "light": QualityProfile("light", "Light", 23, "veryfast",
+                            low_res_bonus=0, audio_kbps=96),
     "turbo": QualityProfile("turbo", "Turbo", 25, "ultrafast"),
     "fast": QualityProfile("fast", "Fast", 25, "veryfast"),
     "balanced": QualityProfile("balanced", "Balanced", 23, "medium"),
