@@ -444,3 +444,26 @@ async def test_real_errors_are_not_retried(env):
         await fc_pipeline.run_fc_job(env.rt, j, CancelToken(), StubReporter(),
                                      0.0, {}, "A")
     assert len(calls) == 1          # single voice → single attempt, nothing to fall back to
+
+
+async def test_hardsub_with_subtitle_skips_french_voice_copy(env, monkeypatch):
+    from bot.services import cloudconvert as cc
+    job = await _queued_job(env, source="embedded_auto", sub_text=None,
+                            fc_style="b")
+    _fr_cc_setup(env, env.tmp, monkeypatch)
+    called = {"keep": 0, "probe": 0}
+
+    async def keep(*a, **k):
+        called["keep"] += 1
+        raise AssertionError("no French-voice copy expected with a subtitle")
+
+    async def probe(*a, **k):
+        called["probe"] += 1
+        raise AssertionError("no extra probe expected with a subtitle")
+
+    monkeypatch.setattr(cc, "keep_audio_cloud", keep)
+    monkeypatch.setattr(fc_pipeline, "probe_media", probe)
+    local, remote, media = await fc_pipeline._french_audio_source(
+        env.rt, job, "https://seedr/v.mkv", None, env.tmp, CancelToken(),
+        StubReporter(), "B", [], True)
+    assert (local, remote) == ("", "") and called == {"keep": 0, "probe": 0}

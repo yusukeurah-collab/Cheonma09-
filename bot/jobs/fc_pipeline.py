@@ -208,7 +208,7 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
                                media: MediaInfo | None, work: Path,
                                token: CancelToken, reporter: ProgressReporter,
                                style: str, cleanups: list | None = None,
-                               with_subs: bool = True,
+                               with_subs: bool = False,
                                ) -> tuple[str, str, MediaInfo | None]:
     """Several voices in the source and one of them French → a copy that has
     ONLY the French audio (stream copy, no re-encode).
@@ -226,6 +226,10 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
     from bot.services.download import DownloadError, download_url
 
     cfg = rt.config
+    if with_subs:
+        # With a subtitle (hardsub) the French-voice copy is skipped: no probe,
+        # no CloudConvert copy, so the analysis stays fast.
+        return "", "", media
     if media is None:
         try:
             media = await probe_media(video_url, ffprobe=cfg.ffprobe_path,

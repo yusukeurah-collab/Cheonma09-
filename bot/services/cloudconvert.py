@@ -61,12 +61,60 @@ async def pick_working_key(api_keys: list[str]) -> str:
     raise RuntimeError("Aucune clé CloudConvert valide avec des crédits restants.")
 
 
+class CCHttpError(RuntimeError):
+    """Job creation refused by CloudConvert (carries the HTTP status)."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# Key problems: bad/revoked key, out of credits (402), forbidden, rate-limited.
+CC_KEY_REFUSED_STATUSES = (401, 402, 403, 429)
+_CC_KEY_COOLDOWN = {401: 1800.0, 402: 1800.0, 403: 1800.0, 429: 60.0}
+_CC_REFUSED_UNTIL: dict[str, float] = {}
+
+
+async def cc_with_key_rotation(api_keys: str, run):
+    """`await run(api_key)` with each CloudConvert key in turn. Moves on only
+    when CloudConvert refuses to CREATE the job because of the key itself
+    (401/402/403/429) — nothing has been processed yet, so retrying is safe.
+    A key just refused is tried last for a while."""
+    import time
+    keys = parse_api_keys(api_keys)
+    if not keys:
+        raise RuntimeError("CloudConvert API key is missing.")
+    now = time.monotonic()
+    keys.sort(key=lambda k: _CC_REFUSED_UNTIL.get(k, 0.0) > now)   # stable
+    last: CCHttpError | None = None
+    for i, key in enumerate(keys, 1):
+        try:
+            result = await run(key)
+            _CC_REFUSED_UNTIL.pop(key, None)
+            return result
+        except CCHttpError as exc:
+            if exc.status not in CC_KEY_REFUSED_STATUSES:
+                raise
+            last = exc
+            _CC_REFUSED_UNTIL[key] = time.monotonic() + _CC_KEY_COOLDOWN.get(exc.status, 60.0)
+            log.warning("CloudConvert key %d/%d refused (HTTP %s) — %s",
+                        i, len(keys), exc.status,
+                        "trying the next one" if i < len(keys) else "no key left")
+    if len(keys) > 1:
+        raise RuntimeError(
+            f"Toutes les clés CloudConvert sont refusées ou sans crédit "
+            f"({last.status}). Ajoute une clé ou attends la remise à zéro du quota.")
+    raise last
+
+
 async def _post_job(api_key: str, payload: dict) -> dict:
     async with aiohttp.ClientSession(timeout=_TIMEOUT_SHORT) as sess:
         async with sess.post(f"{CC_API}/jobs", json=payload, headers=_headers(api_key)) as resp:
             data = await resp.json()
             if resp.status not in (200, 201):
-                raise RuntimeError(data.get("message") or f"CloudConvert job creation failed ({resp.status})")
+                raise CCHttpError(
+                    data.get("message") or f"CloudConvert job creation failed ({resp.status})",
+                    resp.status)
             return data["data"]
 
 
@@ -166,8 +214,8 @@ def _build_payload(*, video_url: str, input_format: str, output_filename: str,
     }
 
 
-async def compress_remote_url(
-    api_keys: str,
+async def _compress_remote_url_one(
+    api_key: str,
     video_url: str,
     source_name: str,
     dest_dir: str,
@@ -179,7 +227,6 @@ async def compress_remote_url(
     url_cb: Optional[Callable[[str], Awaitable[None]]] = None,
 ) -> str:
     """Compress a video (direct URL) with CloudConvert. Returns the local file path."""
-    api_key = await pick_working_key(parse_api_keys(api_keys))
     cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
     clean_name = unquote(source_name)
     input_format = os.path.splitext(clean_name)[1].lstrip(".").lower() or "mp4"
@@ -202,6 +249,13 @@ async def compress_remote_url(
         except Exception as exc:  # noqa: BLE001
             log.warning("url_cb failed (non-blocking): %s", exc)
     return await _download_file(url, output_path, download_cb)
+
+
+async def compress_remote_url(api_keys: str, *args, **kwargs):
+    """compress_remote_url() trying each CloudConvert key in turn when one is out of
+    credit or refused (see `cc_with_key_rotation`)."""
+    return await cc_with_key_rotation(
+        api_keys, lambda key: _compress_remote_url_one(key, *args, **kwargs))
 
 
 async def compress_with_fallback(
@@ -322,8 +376,8 @@ def _logo_b64(path: str) -> str:
         return ""
 
 
-async def watermark_cloud(
-    api_keys: str,
+async def _watermark_cloud_one(
+    api_key: str,
     *,
     dest_dir: str,
     source_name: str,
@@ -343,7 +397,6 @@ async def watermark_cloud(
     """
     if bool(video_url) == bool(local_path):
         raise ValueError("Give exactly one of video_url / local_path.")
-    api_key = await pick_working_key(parse_api_keys(api_keys))
     clean = os.path.basename(unquote(source_name)) or "video.mp4"
     out_name = clean if "." in clean else clean + ".mp4"
     out_path = os.path.join(dest_dir, "wm_" + out_name)
@@ -360,6 +413,15 @@ async def watermark_cloud(
 
 
 # ── Keep ONE audio track (the French one) on CloudConvert ───────────────
+
+
+async def watermark_cloud(api_keys: str, *args, **kwargs):
+    """watermark_cloud() trying each CloudConvert key in turn when one is out of
+    credit or refused (see `cc_with_key_rotation`)."""
+    return await cc_with_key_rotation(
+        api_keys, lambda key: _watermark_cloud_one(key, *args, **kwargs))
+
+
 def _safe_ext(name: str) -> str:
     ext = os.path.splitext(unquote(name or ""))[1].lstrip(".").lower()
     return ext if re.fullmatch(r"[a-z0-9]{2,5}", ext) else "mkv"
@@ -395,13 +457,12 @@ class CloudAudioCopy:
         await _delete_job(self._key, self._job_id)
 
 
-async def keep_audio_cloud(api_keys: str, *, video_url: str, source_name: str,
+async def _keep_audio_cloud_one(api_key: str, *, video_url: str, source_name: str,
                            audio_index: int,
                            process_cb: ProgressCB = None) -> CloudAudioCopy:
     """Nothing is downloaded here: CloudConvert fetches `video_url`, copies the
     video + the audio track number `audio_index` (stream copy, no re-encode)
     and hands back a temporary URL of the result."""
-    api_key = await pick_working_key(parse_api_keys(api_keys))
     job = await _post_job(api_key, build_keep_audio_payload(
         video_url=video_url, source_name=source_name, audio_index=audio_index))
     job_id = job.get("id", "?")
@@ -415,3 +476,10 @@ async def keep_audio_cloud(api_keys: str, *, video_url: str, source_name: str,
         await _delete_job(api_key, job_id)
         raise RuntimeError("CloudConvert a terminé sans URL d'export.")
     return CloudAudioCopy(url, api_key, job_id)
+
+
+async def keep_audio_cloud(api_keys: str, *args, **kwargs):
+    """keep_audio_cloud() trying each CloudConvert key in turn when one is out of
+    credit or refused (see `cc_with_key_rotation`)."""
+    return await cc_with_key_rotation(
+        api_keys, lambda key: _keep_audio_cloud_one(key, *args, **kwargs))
