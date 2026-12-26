@@ -231,7 +231,7 @@ async def _compress_remote_url_one(
     clean_name = unquote(source_name)
     input_format = os.path.splitext(clean_name)[1].lstrip(".").lower() or "mp4"
     suffix = resolution_label(resize[1]) if resize else None
-    output_name = build_final_name(clean_name, override_quality=suffix, output_ext="mp4")
+    output_name = build_final_name(clean_name, override_quality=suffix, output_ext="mp4", keep_quality_tag=True)
     output_path = os.path.join(dest_dir, output_name)
 
     payload = _build_payload(video_url=video_url, input_format=input_format,
@@ -268,7 +268,7 @@ async def _compress_local_file_one(api_key: str, local_path: str, dest_dir: str,
     name = os.path.basename(local_path)
     input_format = os.path.splitext(name)[1].lstrip(".").lower() or "mp4"
     suffix = resolution_label(resize[1]) if resize else None
-    output_name = build_final_name(name, override_quality=suffix, output_ext="mp4")
+    output_name = build_final_name(name, override_quality=suffix, output_ext="mp4", keep_quality_tag=True)
 
     payload = _build_payload(video_url="", input_format=input_format,
                              output_filename=output_name, crf=cfg.crf,
