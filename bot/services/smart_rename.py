@@ -113,8 +113,10 @@ def build_final_name(
     override_codec: str | None = None,   # accepté pour compatibilité, ignoré (plus de codec dans le nom)
     output_ext: str | None = None,
     keep_quality_tag: bool = False,
+    lang_tag: bool = True,
 ) -> str:
-    """Nom final : "<Titre> EP<xx> VOSTFR<ext>".
+    """Nom final : "<Titre> EP<xx> VOSTFR<ext>" (sans « VOSTFR » si
+    `lang_tag=False`, p. ex. une conversion sans sous-titres).
 
     override_quality n'est écrit dans le nom que si keep_quality_tag=True
     (utilisé quand un même job sort PLUSIEURS qualités : sans ça, "480p" et
@@ -131,7 +133,8 @@ def build_final_name(
     parts = [title]
     if episode is not None:
         parts.append(f"EP{episode:02d}")
-    parts.append(LANG_TAG)
+    if lang_tag:
+        parts.append(LANG_TAG)
     if keep_quality_tag and override_quality:
         parts.append(override_quality)
 

@@ -269,3 +269,82 @@ async def test_not_configured_is_a_clear_error(env):
     from bot.utils.validation import ValidationError
     with pytest.raises(ValidationError, match="FC_API_KEYS"):
         await _run(env, job)
+
+
+# ── « Sans changement »: no subtitle at all ─────────────────────────────
+
+async def test_no_change_skips_subtitles_entirely(env):
+    job = await _queued_job(env, source="embedded_auto", sub_text=None,
+                            fc_style="orig")
+
+    async def boom(*a, **k):
+        raise AssertionError("no subtitle work expected")
+
+    env.monkeypatch.setattr(fc_pipeline, "_resolve_subtitle", boom)
+    env.monkeypatch.setattr(fc_pipeline, "extract_text_subtitle", boom)
+    await _run(env, job)
+    (fc,) = env.calls["fc"]
+    assert fc["sub"] == "" and fc["style_key"] == "orig"
+    assert (await env.rt.repo.get(job.id)).status == JobStatus.COMPLETED
+
+
+async def test_no_change_multi_quality_with_french_audio_on_cloudconvert(env):
+    from tests.test_audio_pick import aud, _multi_media
+    from bot.services import cloudconvert as cc
+
+    job = await _queued_job(env, source="embedded_auto", sub_text=None,
+                            fc_style="orig", fc_res=720, fc_res_list=[360, 720])
+    seen = {}
+
+    async def fake_multi(api_keys, video_url, source_name, subtitle_path,
+                         dest_dir, *, qualities, on_ready=None, **kw):
+        seen.update(url=video_url, sub=subtitle_path, q=list(qualities), kw=kw)
+        out = {}
+        for q in qualities:
+            p = Path(dest_dir) / f"Show EP01 {q}.mp4"
+            p.write_bytes(b"\0" * 2048)
+            out[q] = str(p)
+            if on_ready:
+                await on_ready(q, str(p))
+        return out
+
+    class Copy:
+        url = "https://cc.example/out.mkv"
+
+        async def delete(self):
+            seen["deleted"] = True
+
+    async def fake_keep(keys, **kw):
+        return Copy()
+
+    async def fake_probe(path, **kw):
+        m = _multi_media(aud("jpn", i=1), aud("fre", i=2))
+        m.size = 1000
+        return m
+
+    env.monkeypatch.setattr(fc_pipeline.freeconvert, "hardsub_remote_url_multi",
+                            fake_multi)
+    env.monkeypatch.setattr(cc, "keep_audio_cloud", fake_keep)
+    env.monkeypatch.setattr(fc_pipeline, "probe_media", fake_probe)
+    env.monkeypatch.setenv("CLOUDCONVERT_API_KEYS", "cc1")
+    await _run(env, job)
+    assert seen["url"] == "https://cc.example/out.mkv" and seen["sub"] == ""
+    assert seen["deleted"] is True
+    assert (await env.rt.repo.get(job.id)).status == JobStatus.COMPLETED
+
+
+def test_no_subtitle_output_name_has_no_vostfr():
+    from bot.services.smart_rename import build_final_name
+    assert "VOSTFR" in build_final_name("Show.S01E02.mkv", output_ext="mp4")
+    name = build_final_name("Show.S01E02.mkv", output_ext="mp4", lang_tag=False)
+    assert "VOSTFR" not in name and name.endswith(".mp4") and "EP02" in name
+
+
+def test_internal_error_message_is_short_and_without_links():
+    from bot.jobs.worker import _short_error
+    exc = RuntimeError("import failed for https://cdn.example/a.mkv?token=SECRET "
+                       "status 403")
+    out = _short_error(exc)
+    assert out.startswith("RuntimeError:") and "SECRET" not in out
+    assert "<url>" in out and len(out) <= 160
+    assert _short_error(KeyError()) == "KeyError"

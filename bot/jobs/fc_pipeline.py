@@ -201,6 +201,7 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
                                media: MediaInfo | None, work: Path,
                                token: CancelToken, reporter: ProgressReporter,
                                style: str, cleanups: list | None = None,
+                               with_subs: bool = True,
                                ) -> tuple[str, str, MediaInfo | None]:
     """Several voices in the source and one of them French → a copy that has
     ONLY the French audio (stream copy, no re-encode).
@@ -240,7 +241,7 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
                 panels.stage_panel(
                     title="Voix française · CloudConvert", icon="🇫🇷",
                     filename=job.input_name,
-                    stages=panels.pipeline_stages("analyse", with_subtitles=True),
+                    stages=panels.pipeline_stages("analyse", with_subtitles=with_subs),
                     note=detail, pct=pct,
                     elapsed=time.monotonic() - cc_started, style=style),
                 reply_markup=keyboards.cancel_only(job.id))
@@ -271,7 +272,7 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
     out = work / "input" / f"fr{suffix}"
     src.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    stages = panels.pipeline_stages("download", with_subtitles=True)
+    stages = panels.pipeline_stages("download", with_subtitles=with_subs)
 
     async def _progress(done: int, total: int) -> None:
         elapsed = time.monotonic() - started
@@ -291,7 +292,7 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
         await reporter.update(
             panels.stage_panel(
                 title="Voix française", icon="🇫🇷", filename=job.input_name,
-                stages=panels.pipeline_stages("analyse", with_subtitles=True),
+                stages=panels.pipeline_stages("analyse", with_subtitles=with_subs),
                 note="Conservation de la piste audio française uniquement…",
                 show_bar=False, style=style),
             reply_markup=keyboards.cancel_only(job.id), force=True)
@@ -425,7 +426,8 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
 
     # Several voices → send FreeConvert a copy that has only the French one.
     fr_local, fr_remote, media = await _french_audio_source(
-        rt, job, video_url, media, work, token, reporter, style, cleanups)
+        rt, job, video_url, media, work, token, reporter, style, cleanups,
+        with_subs)
     if fr_local:
         await reporter.update(
             panels.stage_panel(

@@ -54,6 +54,14 @@ USER_ERRORS = (ValidationError, SubtitleError, DownloadError, SeedrError,
                ProbeError, ExtractionError, UploadError)
 
 
+def _short_error(exc: BaseException) -> str:
+    """`Type: message`, one short line, links removed (they can carry tokens)."""
+    import re
+    msg = re.sub(r"https?://\S+", "<url>", " ".join(str(exc).split()))
+    text = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return text[:160]
+
+
 async def run_job(job_id: str, token: CancelToken) -> None:
     rt = get_runtime()
     job = await rt.repo.get(job_id)
@@ -111,10 +119,11 @@ async def run_job(job_id: str, token: CancelToken) -> None:
     except USER_ERRORS as exc:
         log.warning("Job %s failed: %s", job_id, exc)
         await _finalise(rt, job_id, reporter, JobStatus.FAILED, str(exc))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         log.exception("Job %s crashed", job_id)
         await _finalise(rt, job_id, reporter, JobStatus.FAILED,
-                        "An internal error occurred. The details were logged.")
+                        f"An internal error occurred ({_short_error(exc)}). "
+                        "The details were logged.")
 
 
 async def _finalise(rt: Runtime, job_id: str, reporter: ProgressReporter,

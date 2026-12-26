@@ -636,6 +636,7 @@ async def hardsub_remote_url(
     quality_override = resolution_label(resize[1]) if resize else None
     output_name = build_final_name(
         clean_source_name, override_quality=quality_override, output_ext="mp4",
+        lang_tag=bool(subtitle_path),
     )
     output_path = os.path.join(dest_dir, output_name)
 
@@ -783,6 +784,7 @@ async def hardsub_remote_url_multi(
         name = build_final_name(
             clean_source_name, override_quality=suffix, output_ext="mp4",
             keep_quality_tag=len(qualities) > 1,
+            lang_tag=bool(subtitle_path),
         )
         output_filenames[quality] = name
         output_paths[quality] = os.path.join(dest_dir, name)
