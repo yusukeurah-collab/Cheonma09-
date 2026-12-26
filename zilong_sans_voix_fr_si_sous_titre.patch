@@ -1,0 +1,315 @@
+diff --git a/bot/jobs/fc_pipeline.py b/bot/jobs/fc_pipeline.py
+index b558947..83d937d 100644
+--- a/bot/jobs/fc_pipeline.py
++++ b/bot/jobs/fc_pipeline.py
+@@ -208,7 +208,7 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+                                media: MediaInfo | None, work: Path,
+                                token: CancelToken, reporter: ProgressReporter,
+                                style: str, cleanups: list | None = None,
+-                               with_subs: bool = True,
++                               with_subs: bool = False,
+                                ) -> tuple[str, str, MediaInfo | None]:
+     """Several voices in the source and one of them French → a copy that has
+     ONLY the French audio (stream copy, no re-encode).
+@@ -226,6 +226,10 @@ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+     from bot.services.download import DownloadError, download_url
+ 
+     cfg = rt.config
++    if with_subs:
++        # With a subtitle (hardsub) the French-voice copy is skipped: no probe,
++        # no CloudConvert copy, so the analysis stays fast.
++        return "", "", media
+     if media is None:
+         try:
+             media = await probe_media(video_url, ffprobe=cfg.ffprobe_path,
+diff --git a/bot/services/cloudconvert.py b/bot/services/cloudconvert.py
+index 3b47969..ad5fd21 100644
+--- a/bot/services/cloudconvert.py
++++ b/bot/services/cloudconvert.py
+@@ -61,12 +61,60 @@ async def pick_working_key(api_keys: list[str]) -> str:
+     raise RuntimeError("Aucune clé CloudConvert valide avec des crédits restants.")
+ 
+ 
++class CCHttpError(RuntimeError):
++    """Job creation refused by CloudConvert (carries the HTTP status)."""
++
++    def __init__(self, message: str, status: int) -> None:
++        super().__init__(message)
++        self.status = status
++
++
++# Key problems: bad/revoked key, out of credits (402), forbidden, rate-limited.
++CC_KEY_REFUSED_STATUSES = (401, 402, 403, 429)
++_CC_KEY_COOLDOWN = {401: 1800.0, 402: 1800.0, 403: 1800.0, 429: 60.0}
++_CC_REFUSED_UNTIL: dict[str, float] = {}
++
++
++async def cc_with_key_rotation(api_keys: str, run):
++    """`await run(api_key)` with each CloudConvert key in turn. Moves on only
++    when CloudConvert refuses to CREATE the job because of the key itself
++    (401/402/403/429) — nothing has been processed yet, so retrying is safe.
++    A key just refused is tried last for a while."""
++    import time
++    keys = parse_api_keys(api_keys)
++    if not keys:
++        raise RuntimeError("CloudConvert API key is missing.")
++    now = time.monotonic()
++    keys.sort(key=lambda k: _CC_REFUSED_UNTIL.get(k, 0.0) > now)   # stable
++    last: CCHttpError | None = None
++    for i, key in enumerate(keys, 1):
++        try:
++            result = await run(key)
++            _CC_REFUSED_UNTIL.pop(key, None)
++            return result
++        except CCHttpError as exc:
++            if exc.status not in CC_KEY_REFUSED_STATUSES:
++                raise
++            last = exc
++            _CC_REFUSED_UNTIL[key] = time.monotonic() + _CC_KEY_COOLDOWN.get(exc.status, 60.0)
++            log.warning("CloudConvert key %d/%d refused (HTTP %s) — %s",
++                        i, len(keys), exc.status,
++                        "trying the next one" if i < len(keys) else "no key left")
++    if len(keys) > 1:
++        raise RuntimeError(
++            f"Toutes les clés CloudConvert sont refusées ou sans crédit "
++            f"({last.status}). Ajoute une clé ou attends la remise à zéro du quota.")
++    raise last
++
++
+ async def _post_job(api_key: str, payload: dict) -> dict:
+     async with aiohttp.ClientSession(timeout=_TIMEOUT_SHORT) as sess:
+         async with sess.post(f"{CC_API}/jobs", json=payload, headers=_headers(api_key)) as resp:
+             data = await resp.json()
+             if resp.status not in (200, 201):
+-                raise RuntimeError(data.get("message") or f"CloudConvert job creation failed ({resp.status})")
++                raise CCHttpError(
++                    data.get("message") or f"CloudConvert job creation failed ({resp.status})",
++                    resp.status)
+             return data["data"]
+ 
+ 
+@@ -166,8 +214,8 @@ def _build_payload(*, video_url: str, input_format: str, output_filename: str,
+     }
+ 
+ 
+-async def compress_remote_url(
+-    api_keys: str,
++async def _compress_remote_url_one(
++    api_key: str,
+     video_url: str,
+     source_name: str,
+     dest_dir: str,
+@@ -179,7 +227,6 @@ async def compress_remote_url(
+     url_cb: Optional[Callable[[str], Awaitable[None]]] = None,
+ ) -> str:
+     """Compress a video (direct URL) with CloudConvert. Returns the local file path."""
+-    api_key = await pick_working_key(parse_api_keys(api_keys))
+     cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
+     clean_name = unquote(source_name)
+     input_format = os.path.splitext(clean_name)[1].lstrip(".").lower() or "mp4"
+@@ -204,6 +251,13 @@ async def compress_remote_url(
+     return await _download_file(url, output_path, download_cb)
+ 
+ 
++async def compress_remote_url(api_keys: str, *args, **kwargs):
++    """compress_remote_url() trying each CloudConvert key in turn when one is out of
++    credit or refused (see `cc_with_key_rotation`)."""
++    return await cc_with_key_rotation(
++        api_keys, lambda key: _compress_remote_url_one(key, *args, **kwargs))
++
++
+ async def compress_with_fallback(
+     *,
+     fc_keys: str,
+@@ -322,8 +376,8 @@ def _logo_b64(path: str) -> str:
+         return ""
+ 
+ 
+-async def watermark_cloud(
+-    api_keys: str,
++async def _watermark_cloud_one(
++    api_key: str,
+     *,
+     dest_dir: str,
+     source_name: str,
+@@ -343,7 +397,6 @@ async def watermark_cloud(
+     """
+     if bool(video_url) == bool(local_path):
+         raise ValueError("Give exactly one of video_url / local_path.")
+-    api_key = await pick_working_key(parse_api_keys(api_keys))
+     clean = os.path.basename(unquote(source_name)) or "video.mp4"
+     out_name = clean if "." in clean else clean + ".mp4"
+     out_path = os.path.join(dest_dir, "wm_" + out_name)
+@@ -360,6 +413,15 @@ async def watermark_cloud(
+ 
+ 
+ # ── Keep ONE audio track (the French one) on CloudConvert ───────────────
++
++
++async def watermark_cloud(api_keys: str, *args, **kwargs):
++    """watermark_cloud() trying each CloudConvert key in turn when one is out of
++    credit or refused (see `cc_with_key_rotation`)."""
++    return await cc_with_key_rotation(
++        api_keys, lambda key: _watermark_cloud_one(key, *args, **kwargs))
++
++
+ def _safe_ext(name: str) -> str:
+     ext = os.path.splitext(unquote(name or ""))[1].lstrip(".").lower()
+     return ext if re.fullmatch(r"[a-z0-9]{2,5}", ext) else "mkv"
+@@ -395,13 +457,12 @@ class CloudAudioCopy:
+         await _delete_job(self._key, self._job_id)
+ 
+ 
+-async def keep_audio_cloud(api_keys: str, *, video_url: str, source_name: str,
++async def _keep_audio_cloud_one(api_key: str, *, video_url: str, source_name: str,
+                            audio_index: int,
+                            process_cb: ProgressCB = None) -> CloudAudioCopy:
+     """Nothing is downloaded here: CloudConvert fetches `video_url`, copies the
+     video + the audio track number `audio_index` (stream copy, no re-encode)
+     and hands back a temporary URL of the result."""
+-    api_key = await pick_working_key(parse_api_keys(api_keys))
+     job = await _post_job(api_key, build_keep_audio_payload(
+         video_url=video_url, source_name=source_name, audio_index=audio_index))
+     job_id = job.get("id", "?")
+@@ -415,3 +476,10 @@ async def keep_audio_cloud(api_keys: str, *, video_url: str, source_name: str,
+         await _delete_job(api_key, job_id)
+         raise RuntimeError("CloudConvert a terminé sans URL d'export.")
+     return CloudAudioCopy(url, api_key, job_id)
++
++
++async def keep_audio_cloud(api_keys: str, *args, **kwargs):
++    """keep_audio_cloud() trying each CloudConvert key in turn when one is out of
++    credit or refused (see `cc_with_key_rotation`)."""
++    return await cc_with_key_rotation(
++        api_keys, lambda key: _keep_audio_cloud_one(key, *args, **kwargs))
+diff --git a/tests/test_cc_rotation.py b/tests/test_cc_rotation.py
+new file mode 100644
+index 0000000..a511127
+--- /dev/null
++++ b/tests/test_cc_rotation.py
+@@ -0,0 +1,94 @@
++"""CloudConvert key rotation: an out-of-credit key hands over to the next one."""
++from __future__ import annotations
++
++import pytest
++
++from bot.services import cloudconvert as cc
++
++
++@pytest.fixture(autouse=True)
++def _clear():
++    cc._CC_REFUSED_UNTIL.clear()
++    yield
++    cc._CC_REFUSED_UNTIL.clear()
++
++
++def _env(monkeypatch, dead):
++    used: list[str] = []
++
++    async def post(key, payload):
++        used.append(key)
++        if key in dead:
++            raise cc.CCHttpError("insufficient credits", 402)
++        return {"id": "J", "tasks": []}
++
++    async def wait(key, job_id, cb=None):
++        return {}
++
++    async def delete(key, job_id):
++        return None
++
++    async def dl(url, dest, cb=None):
++        open(dest, "wb").write(b"0" * 10)
++        return dest
++
++    monkeypatch.setattr(cc, "_post_job", post)
++    monkeypatch.setattr(cc, "_wait_for_job", wait)
++    monkeypatch.setattr(cc, "_delete_job", delete)
++    monkeypatch.setattr(cc, "_export_url", lambda job: "https://x/out.mp4")
++    monkeypatch.setattr(cc, "_download_file", dl)
++    return used
++
++
++async def test_compress_rotates_on_402(monkeypatch, tmp_path):
++    used = _env(monkeypatch, dead={"k1"})
++    out = await cc.compress_remote_url("k1,k2", "https://x/v.mp4", "Show.S01E01.mp4",
++                                       str(tmp_path))
++    assert out.endswith(".mp4") and used == ["k1", "k2"]
++
++
++async def test_keep_audio_rotates_on_402(monkeypatch):
++    used = _env(monkeypatch, dead={"k1"})
++    copy = await cc.keep_audio_cloud("k1,k2", video_url="https://x/v.mkv",
++                                     source_name="a.mkv", audio_index=1)
++    assert copy.url == "https://x/out.mp4" and used == ["k1", "k2"]
++
++
++async def test_watermark_rotates_on_402(monkeypatch, tmp_path):
++    used = _env(monkeypatch, dead={"k1"})
++
++    async def run_wm(api_key, payload, out_path, **kw):
++        used.append("wm:" + api_key)
++        if api_key == "k1":                       # job creation refused, as in _post_job
++            raise cc.CCHttpError("insufficient credits", 402)
++        return out_path
++    monkeypatch.setattr(cc, "_run_watermark_job", run_wm)
++    await cc.watermark_cloud("k1,k2", dest_dir=str(tmp_path), source_name="a.mp4",
++                             video_url="https://x/v.mp4", text="@Chan")
++    assert used == ["wm:k1", "wm:k2"]
++
++
++async def test_exhausted_keys_clear_message(monkeypatch, tmp_path):
++    _env(monkeypatch, dead={"k1", "k2"})
++    with pytest.raises(RuntimeError, match="Toutes les clés CloudConvert"):
++        await cc.compress_remote_url("k1,k2", "https://x/v.mp4", "a.mp4", str(tmp_path))
++
++
++async def test_exhausted_key_goes_last_next_time(monkeypatch):
++    used = _env(monkeypatch, dead={"k1"})
++    await cc.keep_audio_cloud("k1,k2", video_url="u", source_name="a.mkv", audio_index=0)
++    used.clear()
++    await cc.keep_audio_cloud("k1,k2", video_url="u", source_name="a.mkv", audio_index=0)
++    assert used == ["k2"]
++
++
++async def test_other_errors_not_rotated(monkeypatch):
++    used = _env(monkeypatch, dead=set())
++
++    async def post(key, payload):
++        used.append(key)
++        raise cc.CCHttpError("bad payload", 422)
++    monkeypatch.setattr(cc, "_post_job", post)
++    with pytest.raises(cc.CCHttpError):
++        await cc.keep_audio_cloud("k1,k2", video_url="u", source_name="a.mkv", audio_index=0)
++    assert used == ["k1"]
+diff --git a/tests/test_fc_pipeline.py b/tests/test_fc_pipeline.py
+index be68895..60923f3 100644
+--- a/tests/test_fc_pipeline.py
++++ b/tests/test_fc_pipeline.py
+@@ -444,3 +444,26 @@ async def test_real_errors_are_not_retried(env):
+         await fc_pipeline.run_fc_job(env.rt, j, CancelToken(), StubReporter(),
+                                      0.0, {}, "A")
+     assert len(calls) == 1          # single voice → single attempt, nothing to fall back to
++
++
++async def test_hardsub_with_subtitle_skips_french_voice_copy(env, monkeypatch):
++    from bot.services import cloudconvert as cc
++    job = await _queued_job(env, source="embedded_auto", sub_text=None,
++                            fc_style="b")
++    _fr_cc_setup(env, env.tmp, monkeypatch)
++    called = {"keep": 0, "probe": 0}
++
++    async def keep(*a, **k):
++        called["keep"] += 1
++        raise AssertionError("no French-voice copy expected with a subtitle")
++
++    async def probe(*a, **k):
++        called["probe"] += 1
++        raise AssertionError("no extra probe expected with a subtitle")
++
++    monkeypatch.setattr(cc, "keep_audio_cloud", keep)
++    monkeypatch.setattr(fc_pipeline, "probe_media", probe)
++    local, remote, media = await fc_pipeline._french_audio_source(
++        env.rt, job, "https://seedr/v.mkv", None, env.tmp, CancelToken(),
++        StubReporter(), "B", [], True)
++    assert (local, remote) == ("", "") and called == {"keep": 0, "probe": 0}
