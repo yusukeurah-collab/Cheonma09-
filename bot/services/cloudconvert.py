@@ -18,6 +18,8 @@ import aiohttp
 
 from bot.services.freeconvert import (
     QUALITY_PROFILES,
+    cbr_kbps_for,
+    target_duration as _target_duration,
     _download_file,
     convert_remote_url,
     normalize_quality_profile,
@@ -188,6 +190,25 @@ async def _wait_for_job(api_key: str, job_id: str, progress_cb: ProgressCB = Non
     raise RuntimeError(f"CloudConvert job {job_id} timed out.")
 
 
+def _apply_cc_bitrate(convert: dict, resize: Optional[tuple[int, int]]) -> None:
+    """Remplace le CRF par un débit vidéo (kbit/s) qui vise la taille voulue.
+    360p -> ~80 Mo avec audio 96k ; autres -> ~180 Mo avec audio 128k.
+    Sans durée connue, le CRF est gardé."""
+    dur = _target_duration.get()
+    if dur <= 0:
+        return
+    height = resize[1] if resize else 0
+    small = 0 < height <= 360
+    mb = 80.0 if small else 180.0
+    audio = 96 if small else 128
+    kbps = cbr_kbps_for(mb, dur, audio)
+    convert.pop("crf", None)
+    convert["video_bitrate"] = kbps
+    convert["audio_bitrate"] = audio
+    log.info("CloudConvert : débit visé %d kbit/s pour ~%d Mo (durée %.0f s)",
+             kbps, mb, dur)
+
+
 def _build_payload(*, video_url: str, input_format: str, output_filename: str,
                    crf: int, preset: str, resize: Optional[tuple[int, int]]) -> dict:
     convert: dict = {
@@ -205,6 +226,7 @@ def _build_payload(*, video_url: str, input_format: str, output_filename: str,
     }
     if resize:
         convert["width"], convert["height"] = resize
+    _apply_cc_bitrate(convert, resize)
     return {
         "tasks": {
             "import-video": {"operation": "import/url", "url": video_url},
