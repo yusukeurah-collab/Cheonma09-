@@ -517,6 +517,32 @@ async def _post_job_with_source(api_key: str, payload: dict,
     return job
 
 
+def _prepare_subtitle_b64(subtitle_path: str, dest_dir: str, base: str,
+                          style_key: str) -> str:
+    """Styled subtitle, base64-encoded for FreeConvert. Empty `subtitle_path`
+    → "" : no subtitle at all (the video is only converted)."""
+    if not subtitle_path:
+        return ""
+    styled_sub_path = os.path.join(dest_dir, f"{base}.VOSTFR.ass")
+    apply_hardsub_style(subtitle_path, styled_sub_path, style_key=style_key)
+    try:
+        return _encode_subtitle_b64(styled_sub_path)
+    finally:
+        if os.path.exists(styled_sub_path):
+            try:
+                os.remove(styled_sub_path)
+            except Exception as exc:
+                log.warning("Impossible de supprimer le sous-titre stylé temporaire: %s", exc)
+
+
+def _add_subtitle_options(options: dict, subtitle_b64: str) -> None:
+    """Burn-in options — only when there is a subtitle to burn."""
+    if subtitle_b64:
+        options["subtitle_add"] = "upload"
+        options["subtitle"] = subtitle_b64
+        options["subtitle_mode"] = "hard"
+
+
 def _create_hardsub_payload(
     *,
     video_url: str,
@@ -535,10 +561,8 @@ def _create_hardsub_payload(
         "video_encoding_speed_h264_265": speed,
         "audio_codec": "aac",
         "audio_bitrate_aac": "128k",
-        "subtitle_add": "upload",
-        "subtitle": subtitle_b64,
-        "subtitle_mode": "hard",
     }
+    _add_subtitle_options(options, subtitle_b64)
     if resize:
         width, height = resize
         options["adjust_video_settings"] = "change-resolution"
@@ -615,16 +639,7 @@ async def hardsub_remote_url(
     )
     output_path = os.path.join(dest_dir, output_name)
 
-    styled_sub_path = os.path.join(dest_dir, f"{base}.VOSTFR.ass")
-    apply_hardsub_style(subtitle_path, styled_sub_path, style_key=style_key)
-    try:
-        subtitle_b64 = _encode_subtitle_b64(styled_sub_path)
-    finally:
-        if os.path.exists(styled_sub_path):
-            try:
-                os.remove(styled_sub_path)
-            except Exception as exc:
-                log.warning("Impossible de supprimer le sous-titre stylé temporaire: %s", exc)
+    subtitle_b64 = _prepare_subtitle_b64(subtitle_path, dest_dir, base, style_key)
 
     payload = _create_hardsub_payload(
         video_url=video_url,
@@ -679,10 +694,8 @@ def _create_hardsub_multi_payload(
             "video_encoding_speed_h264_265": speed,
             "audio_codec": "aac",
             "audio_bitrate_aac": "128k",
-            "subtitle_add": "upload",
-            "subtitle": subtitle_b64,
-            "subtitle_mode": "hard",
         }
+        _add_subtitle_options(options, subtitle_b64)
         if resize:
             width, height = resize
             options["adjust_video_settings"] = "change-resolution"
@@ -774,16 +787,7 @@ async def hardsub_remote_url_multi(
         output_filenames[quality] = name
         output_paths[quality] = os.path.join(dest_dir, name)
 
-    styled_sub_path = os.path.join(dest_dir, f"{base}.VOSTFR.ass")
-    apply_hardsub_style(subtitle_path, styled_sub_path, style_key=style_key)
-    try:
-        subtitle_b64 = _encode_subtitle_b64(styled_sub_path)
-    finally:
-        if os.path.exists(styled_sub_path):
-            try:
-                os.remove(styled_sub_path)
-            except Exception as exc:
-                log.warning("Impossible de supprimer le sous-titre stylé temporaire: %s", exc)
+    subtitle_b64 = _prepare_subtitle_b64(subtitle_path, dest_dir, base, style_key)
 
     payload = _create_hardsub_multi_payload(
         video_url=video_url, input_format=input_format, output_format="mp4",

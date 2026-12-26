@@ -30,7 +30,8 @@ from bot.services.codec_profiles import RESIZE_CHOICES
 from bot.services.dump import send_to_dumps
 from bot.services.extraction import extract_text_subtitle
 from bot.services.ffprobe import MediaInfo, ProbeError, probe_media
-from bot.services.house_style import NO_CHANGE_KEY, STYLE_PRESET_LABELS
+from bot.services.house_style import (
+    NO_CHANGE_KEY, STYLE_PRESET_LABELS, is_no_change)
 from bot.services.seedr import SeedrClient
 from bot.services.subtitles import SubtitleError, prepare_subtitle_file
 from bot.services.thumbnail import make_thumbnails
@@ -123,7 +124,9 @@ def _settings_line(job: Job, res: int | None = None) -> str:
                                              "Original quality")
     else:
         q = " + ".join(_res_label(r) for r in choices)
-    st = STYLE_PRESET_LABELS.get(str(job.options.get("fc_style", "a")), "Style A")
+    key = str(job.options.get("fc_style", "a"))
+    st = ("Sans sous-titres" if is_no_change(key)
+          else STYLE_PRESET_LABELS.get(key, "Style A"))
     return f"FreeConvert · {q} · {st}"
 
 
@@ -381,8 +384,10 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     o = job.options
     resolutions = fc_res_list(o)
     style_key = str(o.get("fc_style", "a"))
+    no_subs = is_no_change(style_key)      # « Sans changement » → no subtitle
+    with_subs = not no_subs
     settings_line = _settings_line(job)
-    stages = panels.pipeline_stages("analyse", with_subtitles=True)
+    stages = panels.pipeline_stages("analyse", with_subtitles=with_subs)
 
     # ── 1. Resolve the video URL (+ external subtitle) ──────────────────
     await rt.repo.transition(job.id, JobStatus.DOWNLOADING, stage="preparing")
@@ -397,22 +402,25 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     token.raise_if_cancelled()
 
     # ── 2. Subtitle (upload / matched / extracted French track) ─────────
-    await rt.repo.transition(job.id, JobStatus.PREPARING_SUBTITLES,
-                             stage="subtitles")
-    await reporter.update(
-        panels.stage_panel(
-            title="Preparing subtitles", icon="💬", filename=job.input_name,
-            stages=panels.pipeline_stages("subtitles", with_subtitles=True),
-            note=("Extracting the French track…"
-                  if o.get("subtitle_source") == "embedded_auto" else ""),
-            show_bar=False, style=style),
-        reply_markup=keyboards.cancel_only(job.id),
-    )
-    try:
-        sub_path, media = await _resolve_subtitle(rt, job, video_url, work, token)
-    except NeedSubtitle as exc:
-        await _ask_for_subtitle(rt, job, reporter, exc.reason)
-        return
+    # None at all for « Sans changement »: the video is only converted.
+    sub_path, media = "", None
+    if with_subs:
+        await rt.repo.transition(job.id, JobStatus.PREPARING_SUBTITLES,
+                                 stage="subtitles")
+        await reporter.update(
+            panels.stage_panel(
+                title="Preparing subtitles", icon="💬", filename=job.input_name,
+                stages=panels.pipeline_stages("subtitles", with_subtitles=with_subs),
+                note=("Extracting the French track…"
+                      if o.get("subtitle_source") == "embedded_auto" else ""),
+                show_bar=False, style=style),
+            reply_markup=keyboards.cancel_only(job.id),
+        )
+        try:
+            sub_path, media = await _resolve_subtitle(rt, job, video_url, work, token)
+        except NeedSubtitle as exc:
+            await _ask_for_subtitle(rt, job, reporter, exc.reason)
+            return
     token.raise_if_cancelled()
 
     # Several voices → send FreeConvert a copy that has only the French one.
@@ -423,7 +431,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
             panels.stage_panel(
                 title="FreeConvert", icon="☁️", filename=job.input_name,
                 profile=settings_line,
-                stages=panels.pipeline_stages("encode", with_subtitles=True),
+                stages=panels.pipeline_stages("encode", with_subtitles=with_subs),
                 note="Envoi de la version voix française…",
                 show_bar=False, style=style),
             reply_markup=keyboards.cancel_only(job.id), force=True)
@@ -453,7 +461,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
             panels.stage_panel(
                 title="FreeConvert", icon="☁️", filename=job.input_name,
                 profile=settings_line,
-                stages=panels.pipeline_stages("encode", with_subtitles=True),
+                stages=panels.pipeline_stages("encode", with_subtitles=with_subs),
                 note=detail, pct=pct,
                 elapsed=time.monotonic() - fc_started, style=style),
             reply_markup=keyboards.cancel_only(job.id),
@@ -465,7 +473,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
         await reporter.update(
             panels.stage_panel(
                 title="Fetching result", icon="📥", filename=job.input_name,
-                stages=panels.pipeline_stages("upload", with_subtitles=True),
+                stages=panels.pipeline_stages("upload", with_subtitles=with_subs),
                 note=detail, pct=pct,
                 elapsed=time.monotonic() - fc_started, style=style),
             reply_markup=keyboards.cancel_only(job.id),
@@ -500,7 +508,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     # waiting for the slowest one.
     from bot.services.user_settings import value_of
     upload_pref = value_of(settings or {}, "upload_as")
-    upload_stages = panels.pipeline_stages("upload", with_subtitles=True)
+    upload_stages = panels.pipeline_stages("upload", with_subtitles=with_subs)
     limit_mb = cfg.max_output_size // 1024**2
     skipped: list[str] = []
     delivered: list[tuple[int, Path, int]] = []     # (quality, file, bytes)

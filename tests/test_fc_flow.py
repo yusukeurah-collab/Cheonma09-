@@ -90,10 +90,10 @@ def test_quality_menu_has_all_choices_and_valid_callbacks():
         assert parse(data) is not None
 
 
-def test_style_menu_offers_a_b_c_d_and_original():
+def test_style_menu_offers_styles_and_no_change():
     args = {parse(d).arg for d in _cbs(keyboards.fc_style_menu("abcd1234"))
             if parse(d).verb == "fy"}
-    assert args == {"a", "b", "c", "d", "orig"}
+    assert args == {"a", "b", "c", "d", "e", "orig"}
 
 
 def test_episodes_menu_fc_button():
@@ -140,8 +140,13 @@ async def test_original_quality_and_orig_style_accepted(rt):
     await wizard.handle_selection(rt, job, "fq", "0")
     await wizard.handle_selection(rt, job, "fq", "done")
     assert job.options["fc_res"] == 0
-    await wizard.handle_selection(rt, job, "fy", "orig")
-    assert job.options["fc_style"] == "orig"
+    text, kb, alert = await wizard.handle_selection(rt, job, "fy", "orig")
+    assert alert is None and job.options["fc_style"] == "orig"
+    # « Sans changement » = no subtitle at all: nothing awaited, job queued
+    assert "await" not in job.options and job.options["subtitle_mode"] == "none"
+    assert "subtitle_source" not in job.options
+    assert rt.manager.enqueued == [job.id] and "Queued" in text
+    assert (await rt.repo.get(job.id)).status == JobStatus.QUEUED
 
 
 async def test_bad_args_are_rejected(rt):
@@ -251,3 +256,58 @@ def test_every_style_renders(tmp_path, key):
 def test_gandhi_sans_files_are_found():
     for name in house_style.STYLE_FONT_FILES["c"]:
         assert (Path(house_style.FONTS_DIR) / name).is_file(), name
+
+
+async def test_magnet_no_change_children_get_no_subtitle(rt):
+    parent = _seedr_parent()
+    await rt.repo.insert(parent)
+    await wizard.enter_fc_magnet(rt, parent)
+    await wizard.handle_selection(rt, parent, "fq", "480")
+    await wizard.handle_selection(rt, parent, "fq", "done")
+    text, kb, alert = await wizard.handle_selection(rt, parent, "fy", "orig")
+    assert alert is None and "Queued 2" in text and "sans sous-titres" in text
+    kids = [await rt.repo.get(j) for j in rt.manager.enqueued]
+    assert len(kids) == 2
+    assert all(k.kind == JobKind.FC_HARDSUB and k.options["fc_style"] == "orig"
+               and k.options["subtitle_mode"] == "none"
+               and k.options["subtitle_source"] == "" for k in kids)
+
+
+# ── FreeConvert payloads without subtitle ───────────────────────────────
+
+def test_payloads_have_no_subtitle_options_when_empty():
+    from bot.services import freeconvert as fc
+    single = fc._create_hardsub_payload(
+        video_url="https://x/v.mkv", input_format="mkv", output_format="mp4",
+        output_filename="o.mp4", subtitle_b64="", crf=23, speed="fast")
+    multi = fc._create_hardsub_multi_payload(
+        video_url="https://x/v.mkv", input_format="mkv", output_format="mp4",
+        qualities={"720p": (1280, 720)}, output_filenames={"720p": "o.mp4"},
+        subtitle_b64="", crf=23, speed="fast")
+    for opts in (single["tasks"]["hardsub"]["options"],
+                 multi["tasks"]["convert_720p"]["options"]):
+        assert not {"subtitle_add", "subtitle", "subtitle_mode"} & set(opts)
+        assert opts["video_codec"] == "libx264"
+
+
+def test_payloads_still_burn_subtitle_when_given():
+    from bot.services import freeconvert as fc
+    p = fc._create_hardsub_payload(
+        video_url="https://x/v.mkv", input_format="mkv", output_format="mp4",
+        output_filename="o.mp4", subtitle_b64="QQ==", crf=23, speed="fast")
+    o = p["tasks"]["hardsub"]["options"]
+    assert o["subtitle_add"] == "upload" and o["subtitle"] == "QQ==" \
+        and o["subtitle_mode"] == "hard"
+
+
+def test_prepare_subtitle_empty_path_means_no_subtitle(tmp_path):
+    from bot.services import freeconvert as fc
+    assert fc._prepare_subtitle_b64("", str(tmp_path), "ep", "orig") == ""
+
+
+def test_settings_line_says_no_subtitles():
+    from bot.jobs.fc_pipeline import _settings_line
+    job = _url_job(options={"fc_style": "orig", "fc_res": 720})
+    assert "Sans sous-titres" in _settings_line(job)
+    job2 = _url_job(options={"fc_style": "b", "fc_res": 720})
+    assert "Style B" in _settings_line(job2)

@@ -152,7 +152,8 @@ def render(job: Job) -> tuple[str, Any]:
                          f"<i>{hint}</i>"), \
             keyboards.fc_quality_menu(jid, sel)
     if step == "fcy":
-        return header + "Choose the subtitle style:", \
+        return header + ("Choose the subtitle style — or “Sans changement” "
+                         "to convert without adding any subtitle:"), \
             keyboards.fc_style_menu(jid)
     if step == "fcsub":
         return header + ("Send the subtitle file now (.ass, .ssa, .srt, "
@@ -306,7 +307,8 @@ async def handle_selection(
             alert = "Unknown quality."
 
     elif verb == "fy":
-        from bot.services.house_style import NO_CHANGE_KEY, STYLE_PRESETS
+        from bot.services.house_style import (
+            NO_CHANGE_KEY, STYLE_PRESETS, is_no_change)
         if arg != NO_CHANGE_KEY and arg not in STYLE_PRESETS:
             alert = "Unknown style."
         else:
@@ -318,6 +320,18 @@ async def handle_selection(
                 from bot.ui.panels import SEP
                 return (f"🚀 <b>Queued {n} episode(s)</b>\n{SEP}\n{summary}\n\n"
                         f"<i>Track with /queue.</i>"), None, None
+            if is_no_change(arg):
+                # « Sans changement » = no subtitle added: straight to the
+                # cloud encode, nothing to upload.
+                advance(job)
+                o["subtitle_mode"] = "none"
+                o.pop("subtitle_source", None)
+                o.pop("await", None)
+                await _save(rt, job)
+                await rt.manager.enqueue(job.id)
+                return ("🚀 Queued ☁️ FreeConvert (sans sous-titres). "
+                        "Progress will appear here.",
+                        keyboards.cancel_only(job.id), None)
             advance(job)
             o["await"] = "subtitle"
 
@@ -475,7 +489,7 @@ async def spawn_seedr_children(rt: Runtime, parent: Job,
     )
 
     if fc:
-        from bot.services.house_style import STYLE_PRESET_LABELS
+        from bot.services.house_style import STYLE_PRESET_LABELS, is_no_change
         po = parent.options
         from bot.jobs.fc_pipeline import fc_res_list
         _qs = fc_res_list(po)
@@ -483,8 +497,12 @@ async def spawn_seedr_children(rt: Runtime, parent: Job,
               if len(_qs) == 1 else
               " + ".join("Original" if r == 0 else f"{r}p" for r in _qs))
         _st = STYLE_PRESET_LABELS.get(str(po.get("fc_style", "a")), "Style A")
-        summary = f"☁️ FreeConvert · 🖥 {_q} · 🎨 {_st} · 💬 FR subtitle extracted automatically"
+        summary = (f"☁️ FreeConvert · 🖥 {_q} · 🚫 sans sous-titres"
+                   if is_no_change(str(po.get("fc_style", "a"))) else
+                   f"☁️ FreeConvert · 🖥 {_q} · 🎨 {_st} · 💬 FR subtitle extracted automatically")
 
+    from bot.services.house_style import is_no_change
+    _fc_no_subs = fc and is_no_change(str(parent.options.get("fc_style", "a")))
     s = parent.seedr
     matches: list[dict] = s.get("matches") or []
     selected: list[int] = s.get("selected") or []
@@ -506,8 +524,11 @@ async def spawn_seedr_children(rt: Runtime, parent: Job,
             sub_mode, sub_source = "hard", "seedr"
         else:
             sub_mode, sub_source = "hard", "embedded_auto"
-        if fc:
-            # FreeConvert always burns subtitles: the matched external one,
+        if fc and _fc_no_subs:
+            # « Sans changement »: FreeConvert converts the video as is.
+            sub_mode, sub_source = "none", ""
+        elif fc:
+            # FreeConvert burns subtitles: the matched external one,
             # else the video's own FR track (stream extractor in the worker).
             sub_mode = "hard"
             sub_source = "seedr" if has_sub else "embedded_auto"
