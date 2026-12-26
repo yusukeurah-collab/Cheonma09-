@@ -62,7 +62,14 @@ def quality_label(profile: str | None) -> str:
 
 
 def parse_api_keys(raw: str) -> list[str]:
-    return [key.strip() for key in (raw or "").split(",") if key.strip()]
+    """Keys from a comma-separated string, in order, without duplicates (the
+    same key listed twice would only waste a rotation attempt)."""
+    keys: list[str] = []
+    for key in (raw or "").split(","):
+        key = key.strip()
+        if key and key not in keys:
+            keys.append(key)
+    return keys
 
 
 def _tune_options(options: dict, cfg: QualityProfile, height: int = 0) -> None:
@@ -148,6 +155,12 @@ class FCHttpError(RuntimeError):
 KEY_REFUSED_STATUSES = (401, 402, 403, 429)
 
 
+# A key that was just refused goes to the back of the line for a while, so the
+# next jobs do not waste a request on it first (it is still tried last).
+_KEY_COOLDOWN = {401: 1800.0, 402: 1800.0, 403: 1800.0, 429: 60.0}
+_REFUSED_UNTIL: dict[str, float] = {}
+
+
 async def with_key_rotation(api_keys: str, run):
     """Call `await run(api_key)` with each key in turn until one is accepted.
 
@@ -158,14 +171,19 @@ async def with_key_rotation(api_keys: str, run):
     keys = parse_api_keys(api_keys)
     if not keys:
         raise RuntimeError("FreeConvert API key is missing.")
+    now = time.monotonic()
+    keys.sort(key=lambda k: _REFUSED_UNTIL.get(k, 0.0) > now)   # stable
     last: FCHttpError | None = None
     for i, key in enumerate(keys, 1):
         try:
-            return await run(key)
+            result = await run(key)
+            _REFUSED_UNTIL.pop(key, None)
+            return result
         except FCHttpError as exc:
             if exc.status not in KEY_REFUSED_STATUSES:
                 raise
             last = exc
+            _REFUSED_UNTIL[key] = time.monotonic() + _KEY_COOLDOWN.get(exc.status, 60.0)
             log.warning("FreeConvert key %d/%d refused (HTTP %s) — %s",
                         i, len(keys), exc.status,
                         "trying the next one" if i < len(keys) else "no key left")
@@ -188,7 +206,7 @@ async def _post_job(api_key: str, payload: dict) -> dict:
                 if resp.status == 402:
                     raise FCHttpError(
                         "Crédits FreeConvert épuisés (402) — ajoute une autre clé "
-                        "dans FC_COMPRESSE ou attends la remise à zéro du quota.", 402)
+                        "(FC_API_KEYS / FC_COMPRESSE) ou attends la remise à zéro du quota.", 402)
                 raise FCHttpError(
                     data.get("message") or f"FreeConvert job creation failed ({resp.status})",
                     resp.status)
@@ -620,8 +638,8 @@ def _create_hardsub_payload(
     }
 
 
-async def hardsub_remote_url(
-    api_keys: str,
+async def _hardsub_remote_url_one(
+    api_key: str,
     video_url: str,
     source_name: str,
     subtitle_path: str,
@@ -655,8 +673,6 @@ async def hardsub_remote_url(
     que FreeConvert a fini son job, AVANT qu'on commence à télécharger le
     résultat.
     """
-    keys = parse_api_keys(api_keys)
-    api_key = await pick_working_key(keys)
 
     clean_source_name = unquote(source_name)
 
@@ -703,6 +719,13 @@ async def hardsub_remote_url(
             log.warning("url_cb a échoué (non bloquant): %s", exc)
 
     return await _download_file(url, output_path, download_cb)
+
+
+async def hardsub_remote_url(api_keys: str, *args, **kwargs):
+    """hardsub_remote_url() trying each FreeConvert key in turn when one is out of
+    credit or refused (see `with_key_rotation`)."""
+    return await with_key_rotation(
+        api_keys, lambda key: _hardsub_remote_url_one(key, *args, **kwargs))
 
 
 def _create_hardsub_multi_payload(
@@ -767,8 +790,8 @@ def _task_problem(job: dict, quality: str) -> str:
     return "; ".join(parts) or "no export URL returned"
 
 
-async def hardsub_remote_url_multi(
-    api_keys: str,
+async def _hardsub_remote_url_multi_one(
+    api_key: str,
     video_url: str,
     source_name: str,
     subtitle_path: str,
@@ -802,8 +825,6 @@ async def hardsub_remote_url_multi(
     échoué est absente du résultat (log warning) plutôt que de faire échouer
     tout le job ; si aucune n'a abouti, une erreur est levée.
     """
-    keys = parse_api_keys(api_keys)
-    api_key = await pick_working_key(keys)
 
     clean_source_name = unquote(source_name)
     base = os.path.splitext(os.path.basename(clean_source_name))[0]
@@ -931,7 +952,7 @@ async def hardsub_remote_url_multi(
         log.info("🔁 FreeConvert : nouvel essai de %s en job séparé", quality)
         try:
             path = await hardsub_remote_url(
-                api_keys, video_url, source_name, subtitle_path, dest_dir,
+                api_key, video_url, source_name, subtitle_path, dest_dir,
                 quality_profile=quality_profile, resize=qualities[quality],
                 style_key=style_key, codec=codec,
                 local_video_path=local_video_path,
@@ -958,6 +979,13 @@ async def hardsub_remote_url_multi(
 # vidéo (lien CDN, lien Seedr signé…). Pour une source qui n'est pas
 # récupérable ainsi, télécharger d'abord le fichier puis utiliser
 # convert_local_file_multi() (import/upload).
+
+
+async def hardsub_remote_url_multi(api_keys: str, *args, **kwargs):
+    """hardsub_remote_url_multi() trying each FreeConvert key in turn when one is out of
+    credit or refused (see `with_key_rotation`)."""
+    return await with_key_rotation(
+        api_keys, lambda key: _hardsub_remote_url_multi_one(key, *args, **kwargs))
 
 
 def _create_convert_payload(
