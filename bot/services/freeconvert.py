@@ -30,6 +30,51 @@ _TIMEOUT_DOWNLOAD = aiohttp.ClientTimeout(total=7200)
 
 ProgressCB = Optional[Callable[[float, str], Awaitable[None]]]
 
+# ── Taille visée (H.264 à débit fixe, CBR) ──────────────────────────────
+from contextvars import ContextVar
+
+# Durée (s) de la vidéo en cours : réglée par fc_pipeline avant l'envoi.
+target_duration: ContextVar = ContextVar("target_duration", default=0.0)
+
+
+def cbr_kbps_for(mb: float, duration_s: float, audio_kbps: int) -> int:
+    """Débit vidéo (kbit/s) pour que la vidéo + l'audio pèsent ~ `mb` Mo."""
+    total = mb * 1024 * 1024 * 8 / duration_s / 1000
+    return max(250, min(16000, int(total - audio_kbps)))
+
+
+def _target_mb(opts: dict) -> float:
+    """80 Mo pour 360p, 180 Mo pour tout le reste (720p, original)."""
+    try:
+        height = int(str(opts.get("video_screen_size") or "").split(":")[1])
+    except (IndexError, ValueError):
+        height = 0
+    return 80.0 if 0 < height <= 360 else 180.0
+
+
+def apply_size_target(payload: dict) -> None:
+    """Remplace le CRF par un débit fixe sur chaque tâche H.264 du payload."""
+    dur = target_duration.get()
+    if dur <= 0:
+        return                      # durée inconnue : on garde le CRF
+    for task in (payload.get("tasks") or {}).values():
+        if not isinstance(task, dict) or task.get("operation") != "convert":
+            continue
+        opts = task.get("options")
+        if not isinstance(opts, dict):
+            continue
+        if opts.get("video_codec") != "libx264" or opts.get("video_rate_control_h264") == "cbr":
+            continue
+        audio = int(str(opts.get("audio_bitrate_aac", "128k")).rstrip("k") or 128)
+        mb = _target_mb(opts)
+        kbps = cbr_kbps_for(mb, dur, audio)
+        opts.pop("video_crf_h264", None)
+        opts["video_rate_control_h264"] = "cbr"
+        opts["video_cbr_h264"] = "custom"
+        opts["custom_video_cbr_h264"] = kbps
+        log.info("Débit visé : %d kbit/s pour ~%d Mo (durée %.0f s)", kbps, mb, dur)
+
+
 
 @dataclass(frozen=True)
 class QualityProfile:
@@ -196,6 +241,7 @@ async def with_key_rotation(api_keys: str, run):
 
 
 async def _post_job(api_key: str, payload: dict) -> dict:
+    apply_size_target(payload)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -545,6 +591,7 @@ def _source_task(video_url: str) -> dict:
 
 async def _post_job_with_source(api_key: str, payload: dict,
                                 local_video_path: str = "") -> dict:
+    apply_size_target(payload)
     """Create the job; when the video is a local file (import/upload), wait
     for the upload form and send the file. The job is deleted on any failure."""
     job = await _post_job(api_key, payload)

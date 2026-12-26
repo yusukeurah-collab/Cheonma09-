@@ -461,6 +461,16 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     multi = len(resolutions) > 1
 
     # ── 3. FreeConvert ──────────────────────────────────────────────────
+    # Durée de la vidéo : sert à calculer le débit qui vise la taille en Mo.
+    dur_info = media
+    if dur_info is None or not dur_info.duration:
+        try:
+            dur_info = await probe_media(fr_local or video_url,
+                                         ffprobe=cfg.ffprobe_path, timeout=60)
+        except ProbeError as exc:
+            log.warning("Job %s: durée inconnue (%s) — CRF par défaut", job.id, exc)
+            dur_info = None
+    freeconvert.target_duration.set(float(dur_info.duration) if dur_info else 0.0)
     await rt.repo.transition(job.id, JobStatus.ENCODING, stage="encoding")
     out_dir = work / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
