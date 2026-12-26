@@ -1,0 +1,414 @@
+diff --git a/Colab_launcher.py b/Colab_launcher.py
+index 823aa65..b5a29b8 100644
+--- a/Colab_launcher.py
++++ b/Colab_launcher.py
+@@ -412,7 +412,7 @@ def _collect_env() -> dict[str, str]:
+     }
+     # Optional passthroughs (only set if present in Secrets)
+     for opt in ("SEEDR_AUTO_DELETE", "SEEDR_POLL_INTERVAL", "SEEDR_TIMEOUT_HOURS",
+-                "MIN_FREE_DISK_GB", "JOB_TIMEOUT_HOURS", "JOB_RETENTION_HOURS",
++                "FC_QUALITY_PROFILE", "MIN_FREE_DISK_GB", "JOB_TIMEOUT_HOURS", "JOB_RETENTION_HOURS",
+                 "DEFAULT_VIDEO_CODEC", "DEFAULT_AUDIO_CODEC", "DEFAULT_RESOLUTION",
+                 "FALLBACK_FONT", "PROGRESS_UPDATE_INTERVAL",
+                 "WATERMARK_IMAGE", "WATERMARK_SIZE", "WATERMARK_LOGO_WIDTH",
+diff --git a/bot/jobs/fc_pipeline.py b/bot/jobs/fc_pipeline.py
+index fe58a91..b558947 100644
+--- a/bot/jobs/fc_pipeline.py
++++ b/bot/jobs/fc_pipeline.py
+@@ -16,6 +16,7 @@ instead of failing.
+ from __future__ import annotations
+ 
+ import asyncio
++import os
+ import logging
+ import time
+ from pathlib import Path
+@@ -197,6 +198,12 @@ async def _resolve_subtitle(rt: Runtime, job: Job, video_url: str,
+     return str(prepared.path), media
+ 
+ 
++# FreeConvert encoding profile. "light" = fast AND light files (veryfast, CRF 27,
++# a bit more at 480p/360p, audio 96k). Others: turbo (fastest, bigger files),
++# fast, balanced, small, best — set FC_QUALITY_PROFILE to change.
++FC_PROFILE = os.environ.get("FC_QUALITY_PROFILE", "light")
++
++
+ async def _french_audio_source(rt: Runtime, job: Job, video_url: str,
+                                media: MediaInfo | None, work: Path,
+                                token: CancelToken, reporter: ProgressReporter,
+@@ -614,7 +621,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+                     cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
+                     str(out_dir),
+                     qualities={k: sizes[r] for k, r in keyed.items()},
+-                    quality_profile="balanced", style_key=style_key,
++                    quality_profile=FC_PROFILE, style_key=style_key,
+                     codec="h264", local_video_path=fr_local,
+                     process_cb=_on_process,
+                     download_cb=_on_download, failures=fc_failures,
+@@ -635,7 +642,7 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
+                 freeconvert.hardsub_remote_url(
+                     cfg.fc_keys_csv, fc_video_url, job.input_name, sub_path,
+                     str(out_dir),
+-                    quality_profile="balanced", resize=sizes[res],
++                    quality_profile=FC_PROFILE, resize=sizes[res],
+                     style_key=style_key, codec="h264",
+                     local_video_path=fr_local,
+                     process_cb=_on_process, download_cb=_on_download,
+diff --git a/bot/services/codec_profiles.py b/bot/services/codec_profiles.py
+index 6106634..100bc4d 100644
+--- a/bot/services/codec_profiles.py
++++ b/bot/services/codec_profiles.py
+@@ -412,3 +412,18 @@ async def describe_fc_support(api_key: Optional[str] = None) -> str:
+         else:
+             lines.append(f"{CODECS[key].tag} : " + ", ".join(f"{k}={v}" for k, v in opts.items()))
+     return "\n".join(lines)
++
++
++_FASTEST_SPEEDS = ("ultrafast", "superfast", "veryfast")
++
++
++async def fastest_fc_speed(input_format: str, api_key: Optional[str] = None) -> str:
++    """Réglage d'encodage H.264 le plus rapide que FreeConvert accepte vraiment
++    (lu dans la liste d'options de l'API). "veryfast" — déjà utilisé par le
++    profil « fast » — si la liste est injoignable."""
++    known = await fetch_fc_video_options(input_format, "mp4", api_key)
++    allowed = _enum_values((known or {}).get("video_encoding_speed_h264_265"))
++    for speed in _FASTEST_SPEEDS:
++        if speed in allowed:
++            return speed
++    return "veryfast"
+diff --git a/bot/services/freeconvert.py b/bot/services/freeconvert.py
+index 1161bf3..5259dc6 100644
+--- a/bot/services/freeconvert.py
++++ b/bot/services/freeconvert.py
+@@ -37,9 +37,14 @@ class QualityProfile:
+     label: str
+     crf: int
+     speed: str
++    low_res_bonus: int = 0     # +bonus CRF at <=480p, +2*bonus at <=360p (smaller files)
++    audio_kbps: int = 0        # 0 = use the Settings audio bitrate; else a cap
+ 
+ 
+ QUALITY_PROFILES = {
++    "light": QualityProfile("light", "Light", 27, "veryfast",
++                            low_res_bonus=1, audio_kbps=96),
++    "turbo": QualityProfile("turbo", "Turbo", 25, "ultrafast"),
+     "fast": QualityProfile("fast", "Fast", 25, "veryfast"),
+     "balanced": QualityProfile("balanced", "Balanced", 23, "medium"),
+     "small": QualityProfile("small", "Small", 28, "faster"),
+@@ -60,6 +65,34 @@ def parse_api_keys(raw: str) -> list[str]:
+     return [key.strip() for key in (raw or "").split(",") if key.strip()]
+ 
+ 
++def _tune_options(options: dict, cfg: QualityProfile, height: int = 0) -> None:
++    """Profile tuning on top of the generic options: a slightly higher CRF for
++    small resolutions (they hardly show the difference, files get lighter) and
++    an audio bitrate cap."""
++    if cfg.low_res_bonus and height and "video_crf_h264" in options:
++        step = 2 if height <= 360 else 1 if height <= 480 else 0
++        options["video_crf_h264"] = options["video_crf_h264"] + step * cfg.low_res_bonus
++    if cfg.audio_kbps and options.get("audio_codec") == "aac":
++        current = str(options.get("audio_bitrate_aac", "128k")).rstrip("k")
++        try:
++            kbps = min(int(current), cfg.audio_kbps)
++        except ValueError:
++            kbps = cfg.audio_kbps
++        options["audio_bitrate_aac"] = f"{kbps}k"
++
++
++async def _profile_for(api_key: str, quality_profile: str,
++                       input_format: str) -> QualityProfile:
++    """Selected profile; « turbo » uses the fastest encoding speed that
++    FreeConvert really offers (never an unsupported value)."""
++    from dataclasses import replace
++    from bot.services.codec_profiles import fastest_fc_speed
++    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
++    if cfg.key == "turbo":
++        cfg = replace(cfg, speed=await fastest_fc_speed(input_format, api_key))
++    return cfg
++
++
+ async def _codec_setup(api_key: str, codec: Optional[str], cfg: QualityProfile, input_format: str):
+     """→ (codec_effectif, options FC à fusionner, débit audio en kbps).
+ 
+@@ -624,12 +657,12 @@ async def hardsub_remote_url(
+     """
+     keys = parse_api_keys(api_keys)
+     api_key = await pick_working_key(keys)
+-    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
+ 
+     clean_source_name = unquote(source_name)
+ 
+     base = os.path.splitext(os.path.basename(clean_source_name))[0]
+     input_format = os.path.splitext(clean_source_name)[1].lstrip(".").lower() or "mkv"
++    cfg = await _profile_for(api_key, quality_profile, input_format)
+ 
+     codec_key, fc_codec_opts, audio_kbps = await _codec_setup(api_key, codec, cfg, input_format)
+ 
+@@ -653,6 +686,8 @@ async def hardsub_remote_url(
+         resize=resize,
+     )
+     merge_fc_video_options(payload["tasks"]["hardsub"]["options"], fc_codec_opts, audio_kbps)
++    _tune_options(payload["tasks"]["hardsub"]["options"], cfg,
++                  resize[1] if resize else 0)
+ 
+     job = await _post_job_with_source(api_key, payload, local_video_path)
+     job_id = job.get("id", "?")
+@@ -769,11 +804,11 @@ async def hardsub_remote_url_multi(
+     """
+     keys = parse_api_keys(api_keys)
+     api_key = await pick_working_key(keys)
+-    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
+ 
+     clean_source_name = unquote(source_name)
+     base = os.path.splitext(os.path.basename(clean_source_name))[0]
+     input_format = os.path.splitext(clean_source_name)[1].lstrip(".").lower() or "mkv"
++    cfg = await _profile_for(api_key, quality_profile, input_format)
+ 
+     codec_key, fc_codec_opts, audio_kbps = await _codec_setup(api_key, codec, cfg, input_format)
+ 
+@@ -799,6 +834,8 @@ async def hardsub_remote_url_multi(
+     for task_name, task in payload["tasks"].items():
+         if task_name.startswith("convert_"):
+             merge_fc_video_options(task["options"], fc_codec_opts, audio_kbps)
++            size = qualities.get(task_name[len("convert_"):])
++            _tune_options(task["options"], cfg, size[1] if size else 0)
+ 
+     job = await _post_job_with_source(api_key, payload, local_video_path)
+     job_id = job.get("id", "?")
+@@ -824,6 +861,8 @@ async def hardsub_remote_url_multi(
+         if not busy and process_cb:
+             await process_cb(pct, msg)
+ 
++    downloads: dict[str, asyncio.Future] = {}
++
+     async def _deliver_worker() -> None:
+         nonlocal busy
+         while True:
+@@ -832,8 +871,10 @@ async def hardsub_remote_url_multi(
+                 return
+             busy = True
+             try:
+-                path = await _download_file(urls[quality], output_paths[quality],
+-                                            _cb_for(quality))
++                # The download started the moment the link appeared (see
++                # _on_poll) — usually already running or done while the
++                # previous quality was being delivered.
++                path = await downloads[quality]
+                 results[quality] = path
+                 if on_ready:
+                     await on_ready(quality, path)
+@@ -860,6 +901,10 @@ async def hardsub_remote_url_multi(
+                     await url_cb(quality, url)
+                 except Exception as exc:
+                     log.warning("url_cb a échoué (non bloquant): %s", exc)
++            # One connection per link (FreeConvert links dislike more), but
++            # the different qualities download side by side.
++            downloads[quality] = asyncio.ensure_future(
++                _download_file(url, output_paths[quality], _cb_for(quality)))
+             queue.put_nowait(quality)
+ 
+     try:
+@@ -871,6 +916,8 @@ async def hardsub_remote_url_multi(
+         await worker               # every ready quality downloaded + delivered
+     except BaseException as exc:
+         worker.cancel()
++        for dl_task in downloads.values():
++            dl_task.cancel()
+         if not isinstance(exc, asyncio.CancelledError):
+             await _delete_job(api_key, job_id)   # stop paying for the rest
+         raise
+diff --git a/tests/test_fc_speed.py b/tests/test_fc_speed.py
+new file mode 100644
+index 0000000..800ff6f
+--- /dev/null
++++ b/tests/test_fc_speed.py
+@@ -0,0 +1,188 @@
++"""FreeConvert speed: turbo profile (fastest *accepted* setting) and
++qualities downloading side by side."""
++from __future__ import annotations
++
++import asyncio
++import tempfile
++
++import pytest
++
++from bot.services import codec_profiles, freeconvert as fc
++
++
++def _enum(*values):
++    return {"video_encoding_speed_h264_265":
++            {"enum_values": [{"value": v} for v in values]}}
++
++
++def _patch_options(monkeypatch, known):
++    async def fake(input_format, output_format="mp4", api_key=None):
++        return known
++    monkeypatch.setattr(codec_profiles, "fetch_fc_video_options", fake)
++
++
++async def test_fastest_speed_is_read_from_the_api(monkeypatch):
++    _patch_options(monkeypatch, _enum("medium", "veryfast", "superfast", "ultrafast"))
++    assert await codec_profiles.fastest_fc_speed("mkv") == "ultrafast"
++    _patch_options(monkeypatch, _enum("medium", "fast", "veryfast"))
++    assert await codec_profiles.fastest_fc_speed("mkv") == "veryfast"
++
++
++async def test_fastest_speed_falls_back_when_api_unreachable(monkeypatch):
++    _patch_options(monkeypatch, None)
++    assert await codec_profiles.fastest_fc_speed("mkv") == "veryfast"
++
++
++async def test_turbo_profile_uses_fastest_accepted_speed(monkeypatch):
++    _patch_options(monkeypatch, _enum("medium", "superfast", "veryfast"))
++    cfg = await fc._profile_for("k", "turbo", "mkv")
++    assert cfg.key == "turbo" and cfg.speed == "superfast" and cfg.crf == 25
++    other = await fc._profile_for("k", "balanced", "mkv")
++    assert other.speed == "medium" and other.crf == 23     # untouched
++
++
++async def test_pipeline_defaults_to_light():
++    from bot.jobs import fc_pipeline
++    assert fc_pipeline.FC_PROFILE == "light"
++
++
++def _snapshot(names):
++    tasks = []
++    for n in names:
++        tasks.append({"name": f"convert_{n}", "status": "finished",
++                      "operation": "convert"})
++        tasks.append({"name": f"export_{n}", "status": "finished",
++                      "operation": "export/url",
++                      "result": {"files": [{"url": f"https://x/{n}.mp4",
++                                            "filename": f"{n}.mp4"}]}})
++    return {"id": "J", "status": "finished", "tasks": tasks}
++
++
++async def test_qualities_download_in_parallel_and_payload_is_turbo(monkeypatch):
++    _patch_options(monkeypatch, _enum("medium", "ultrafast"))
++    captured = {}
++    started: list[str] = []
++    gate = asyncio.Event()
++
++    async def pick(keys): return "k"
++    async def codec_setup(api_key, codec, cfg, input_format): return ("h264", {}, 128)
++
++    async def post(key, payload):
++        captured["payload"] = payload
++        return {"id": "J", "tasks": []}
++
++    async def wait(key, jid, cb=None, ready=None, on_poll=None):
++        snap = _snapshot(["360p", "720p"])
++        if on_poll:
++            await on_poll(snap)
++        return snap
++
++    async def dl(url, dest, cb=None):
++        started.append(url)
++        if len(started) == 2:
++            gate.set()
++        await asyncio.wait_for(gate.wait(), timeout=3)   # sequential → timeout
++        open(dest, "wb").write(b"0" * 10)
++        return dest
++
++    for name, fn in (("pick_working_key", pick), ("_codec_setup", codec_setup),
++                     ("_post_job", post), ("_wait_for_job", wait),
++                     ("_download_file", dl)):
++        monkeypatch.setattr(fc, name, fn)
++
++    delivered = []
++
++    async def ready(q, path):
++        delivered.append(q)
++
++    out = await fc.hardsub_remote_url_multi(
++        "k", "https://cc/out.mkv", "Show.S01E01.mkv", "", tempfile.mkdtemp(),
++        qualities={"360p": (640, 360), "720p": (1280, 720)},
++        quality_profile="turbo", on_ready=ready)
++    assert set(out) == {"360p", "720p"} and delivered == ["360p", "720p"]
++    for name, task in captured["payload"]["tasks"].items():
++        if name.startswith("convert_"):
++            assert task["options"]["video_encoding_speed_h264_265"] == "ultrafast"
++            assert task["options"]["video_crf_h264"] == 25
++
++
++async def test_download_failure_still_raises(monkeypatch):
++    _patch_options(monkeypatch, None)
++
++    async def pick(keys): return "k"
++    async def codec_setup(api_key, codec, cfg, input_format): return ("h264", {}, 128)
++    async def post(key, payload): return {"id": "J", "tasks": []}
++
++    async def wait(key, jid, cb=None, ready=None, on_poll=None):
++        snap = _snapshot(["720p"])
++        if on_poll:
++            await on_poll(snap)
++        return snap
++
++    async def dl(url, dest, cb=None):
++        raise RuntimeError("download broke")
++
++    async def nodel(*a, **k): return None
++
++    for name, fn in (("pick_working_key", pick), ("_codec_setup", codec_setup),
++                     ("_post_job", post), ("_wait_for_job", wait),
++                     ("_download_file", dl), ("_delete_job", nodel)):
++        monkeypatch.setattr(fc, name, fn)
++    with pytest.raises(RuntimeError, match="download broke"):
++        await fc.hardsub_remote_url_multi(
++            "k", "https://x/v.mkv", "Show.S01E01.mkv", "", tempfile.mkdtemp(),
++            qualities={"720p": (1280, 720)}, quality_profile="turbo")
++
++
++def test_tune_options_light_profile_smaller_at_low_resolutions():
++    cfg = fc.QUALITY_PROFILES["light"]
++
++    def opts():
++        return {"video_crf_h264": 27, "audio_codec": "aac",
++                "audio_bitrate_aac": "128k"}
++    o720, o480, o360, orig = opts(), opts(), opts(), opts()
++    fc._tune_options(o720, cfg, 720)
++    fc._tune_options(o480, cfg, 480)
++    fc._tune_options(o360, cfg, 360)
++    fc._tune_options(orig, cfg, 0)
++    assert (o720["video_crf_h264"], o480["video_crf_h264"],
++            o360["video_crf_h264"], orig["video_crf_h264"]) == (27, 28, 29, 27)
++    assert o720["audio_bitrate_aac"] == "96k"
++    low = {"video_crf_h264": 27, "audio_codec": "aac", "audio_bitrate_aac": "64k"}
++    fc._tune_options(low, cfg, 720)
++    assert low["audio_bitrate_aac"] == "64k"          # never raised
++
++
++def test_other_profiles_are_not_tuned():
++    cfg = fc.QUALITY_PROFILES["balanced"]
++    o = {"video_crf_h264": 23, "audio_codec": "aac", "audio_bitrate_aac": "128k"}
++    fc._tune_options(o, cfg, 360)
++    assert o == {"video_crf_h264": 23, "audio_codec": "aac",
++                 "audio_bitrate_aac": "128k"}
++
++
++async def test_light_payload_per_quality(monkeypatch):
++    _patch_options(monkeypatch, _enum("medium", "veryfast", "ultrafast"))
++    captured = {}
++
++    async def pick(keys): return "k"
++    async def codec_setup(api_key, codec, cfg, input_format): return ("h264", {}, 128)
++
++    async def post(key, payload):
++        captured["payload"] = payload
++        raise RuntimeError("stop here")                # the payload is all we need
++
++    for name, fn in (("pick_working_key", pick), ("_codec_setup", codec_setup),
++                     ("_post_job", post)):
++        monkeypatch.setattr(fc, name, fn)
++    with pytest.raises(RuntimeError):
++        await fc.hardsub_remote_url_multi(
++            "k", "https://x/v.mkv", "Show.S01E01.mkv", "", tempfile.mkdtemp(),
++            qualities={"360p": (640, 360), "480p": (854, 480),
++                       "720p": (1280, 720)}, quality_profile="light")
++    tasks = {n: t["options"] for n, t in captured["payload"]["tasks"].items()
++             if n.startswith("convert_")}
++    assert {n: o["video_crf_h264"] for n, o in tasks.items()} == {
++        "convert_360p": 29, "convert_480p": 28, "convert_720p": 27}
++    assert {o["video_encoding_speed_h264_265"] for o in tasks.values()} == {"veryfast"}
++    assert {o["audio_bitrate_aac"] for o in tasks.values()} == {"96k"}
