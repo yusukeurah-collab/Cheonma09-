@@ -258,6 +258,53 @@ async def compress_remote_url(api_keys: str, *args, **kwargs):
         api_keys, lambda key: _compress_remote_url_one(key, *args, **kwargs))
 
 
+async def _compress_local_file_one(api_key: str, local_path: str, dest_dir: str, *,
+                                   quality_profile: str = "balanced",
+                                   resize=None, process_cb: ProgressCB = None,
+                                   download_cb: ProgressCB = None) -> str:
+    from bot.services.freeconvert import _upload_file
+
+    cfg = QUALITY_PROFILES[normalize_quality_profile(quality_profile)]
+    name = os.path.basename(local_path)
+    input_format = os.path.splitext(name)[1].lstrip(".").lower() or "mp4"
+    suffix = resolution_label(resize[1]) if resize else None
+    output_name = build_final_name(name, override_quality=suffix, output_ext="mp4")
+
+    payload = _build_payload(video_url="", input_format=input_format,
+                             output_filename=output_name, crf=cfg.crf,
+                             preset=cfg.speed, resize=resize)
+    payload["tasks"]["import-video"] = {"operation": "import/upload"}
+    job = await _post_job(api_key, payload)
+    job_id = job.get("id", "?")
+    try:
+        form = None
+        for _ in range(30):
+            for task in job.get("tasks") or []:
+                if task.get("name") == "import-video":
+                    form = (task.get("result") or {}).get("form")
+            if form:
+                break
+            await asyncio.sleep(2)
+            job = await _job_status(api_key, job_id)
+        if not form:
+            raise RuntimeError("CloudConvert n'a pas renvoyé de formulaire d'upload.")
+        await _upload_file(form["url"], form.get("parameters") or {}, local_path)
+        job = await _wait_for_job(api_key, job_id, process_cb)
+    except BaseException:
+        await _delete_job(api_key, job_id)
+        raise
+
+    url = _export_url(job)
+    if not url:
+        raise RuntimeError("CloudConvert a terminé sans URL d'export.")
+    return await _download_file(url, os.path.join(dest_dir, output_name), download_cb)
+
+
+async def compress_local_file(api_keys: str, *args, **kwargs):
+    return await cc_with_key_rotation(
+        api_keys, lambda key: _compress_local_file_one(key, *args, **kwargs))
+
+
 async def compress_with_fallback(
     *,
     fc_keys: str,

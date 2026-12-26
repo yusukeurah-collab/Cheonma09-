@@ -339,7 +339,7 @@ async def _process_cloud_compress(client, chat_id: int, user_id: int, status, *,
                                   profile: str, token: str) -> tuple[bool, str]:
     fc_keys = _fc_keys()
     cc_keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
-    if not fc_keys and not (url and cc_keys):
+    if not fc_keys and not cc_keys:
         msg = "❌ Aucune clé FreeConvert configurée (FC_COMPRESSE / FC_API_KEYS)."
         await _safe_edit(status, msg)
         return False, msg
@@ -388,11 +388,25 @@ async def _process_cloud_compress(client, chat_id: int, user_id: int, status, *,
             src_size = os.path.getsize(src_path)
             panel.source_size = src_size
             await panel.enter("Compression cloud")
-            path = await _fc_compress_file(
-                fc_keys, src_path, work, profile=profile, resize=resize,
-                process_cb=panel.cb("Compression cloud"),
-                download_cb=panel.cb("Réception"),
-            )
+            try:
+                if not fc_keys:
+                    raise RuntimeError("Aucune clé FreeConvert.")
+                path = await _fc_compress_file(
+                    fc_keys, src_path, work, profile=profile, resize=resize,
+                    process_cb=panel.cb("Compression cloud"),
+                    download_cb=panel.cb("Réception"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                if not cc_keys:
+                    raise
+                log.warning("FreeConvert failed (%s) — CloudConvert", exc)
+                from bot.services import cloudconvert
+                path = await cloudconvert.compress_local_file(
+                    cc_keys, src_path, work, quality_profile=profile,
+                    resize=resize, process_cb=panel.cb("Compression cloud"),
+                    download_cb=panel.cb("Réception"),
+                )
+                provider = "cloudconvert"
             try:
                 os.remove(src_path)
             except OSError:

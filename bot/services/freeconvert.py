@@ -188,9 +188,10 @@ async def with_key_rotation(api_keys: str, run):
                         i, len(keys), exc.status,
                         "trying the next one" if i < len(keys) else "no key left")
     if len(keys) > 1:
-        raise RuntimeError(
+        raise FCHttpError(
             f"Toutes les clés FreeConvert sont refusées ou sans crédit "
-            f"({last.status}). Ajoute une clé ou attends la remise à zéro du quota.")
+            f"({last.status}). Ajoute une clé ou attends la remise à zéro du quota.",
+            last.status)
     raise last
 
 

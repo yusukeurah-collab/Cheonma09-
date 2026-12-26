@@ -610,7 +610,30 @@ async def _run_fc_job(rt: Runtime, job: Job, token: CancelToken,
     # on CloudConvert can be refused by FreeConvert's importer ("import-video
     # failed"): then the same copy is uploaded instead, and as a last resort
     # the original link is used (all voices kept) so the job still delivers.
+    async def _call_cc(cc_keys: str, cc_url: str) -> None:
+        from bot.services import cloudconvert
+        for res_h in resolutions:
+            out = await _cancellable(
+                cloudconvert.compress_remote_url(
+                    cc_keys, cc_url, job.input_name, str(out_dir),
+                    quality_profile=FC_PROFILE, resize=sizes[res_h],
+                    process_cb=_on_process, download_cb=_on_download),
+                token)
+            await _deliver(res_h, Path(out))
+
     async def _call_fc(fc_video_url: str, fr_local: str) -> None:
+        try:
+            await _run_fc(fc_video_url, fr_local)
+        except freeconvert.FCHttpError as exc:
+            cc_keys = os.environ.get("CLOUDCONVERT_API_KEYS", "")
+            if (with_subs or delivered or not cc_keys
+                    or exc.status not in freeconvert.KEY_REFUSED_STATUSES):
+                raise
+            log.warning("Job %s: FreeConvert unavailable (%s) — CloudConvert",
+                        job.id, exc)
+            await _call_cc(cc_keys, fc_video_url or video_url)
+
+    async def _run_fc(fc_video_url: str, fr_local: str) -> None:
         if multi:
             # One FreeConvert job: the video is imported once and the subtitle is
             # sent once; every selected quality is its own convert + export task.
